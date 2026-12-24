@@ -64,9 +64,13 @@ function Generate() {
       const title = `${template.name}${firstValue ? ` — ${firstValue}` : ""}`;
       const format = template.file_type as "docx" | "pdf";
       const id = await saveGeneratedDocument({ userId: me.user.id, templateId: template.id, templateName: template.name, title, format, blob, data: values });
-      await logActivity("Generated document", "document", id, { title, template: template.name });
+      const audit = await logActivity("Generated document", "document", id, { title, template: template.name });
       downloadBlob(blob, `${safeFileName(title)}.${format}`);
-      toast.success("Document generated and saved");
+      if (audit.error) {
+        toast.warning("Document generated and saved, but activity logging failed.");
+      } else {
+        toast.success("Document generated and saved");
+      }
       qc.invalidateQueries({ queryKey: ["documents"] });
       qc.invalidateQueries({ queryKey: ["dashboard"] });
     } catch (e) {

@@ -8,7 +8,7 @@ import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
 import { Progress } from "@/components/ui/progress";
 import { supabase } from "@/integrations/supabase/client";
-import { downloadFromStorage, fetchTemplateFields, logActivity, meQuery, saveGeneratedDocument } from "@/lib/data";
+import { downloadFromStorage, fetchTemplateFields, logActivity, meQuery, saveGeneratedDocument, settingsQuery } from "@/lib/data";
 import { downloadBlob, fillTemplate, missingRequired, safeFileName, type FieldDef } from "@/lib/generate";
 import { pageHead } from "@/lib/seo";
 
@@ -22,6 +22,8 @@ const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, "");
 function Bulk() {
   const qc = useQueryClient();
   const { data: me } = useQuery(meQuery);
+  const { data: settings } = useQuery(settingsQuery);
+  const maxUploadMb = settings?.max_upload_mb ?? 10;
   const { data: templates } = useQuery({
     queryKey: ["templates", "active"],
     queryFn: async () => (await supabase.from("templates").select("id,name,file_type,storage_path").eq("status", "active").order("name")).data ?? [],
@@ -33,12 +35,12 @@ function Bulk() {
   const [rows, setRows] = useState<Record<string, string>[]>([]);
   const [mapping, setMapping] = useState<Record<string, string>>({});
   const [progress, setProgress] = useState<number | null>(null);
-  const [results, setResults] = useState<{ name: string; blob?: Blob; error?: string }[]>([]);
+  const [results, setResults] = useState<{ key: string; name: string; blob?: Blob; error?: string }[]>([]);
   const [zip, setZip] = useState<Blob | null>(null);
 
   async function onFile(file: File) {
     if (!/\.(xlsx|xls|csv)$/i.test(file.name)) { toast.error("Upload an .xlsx, .xls or .csv file"); return; }
-    if (file.size > 10 * 1024 * 1024) { toast.error("Spreadsheet must be under 10 MB"); return; }
+    if (file.size > maxUploadMb * 1024 * 1024) { toast.error(`Spreadsheet must be under ${maxUploadMb} MB`); return; }
     const XLSX = await import("xlsx");
     const wb = XLSX.read(await file.arrayBuffer(), { type: "array", cellDates: true });
     const sheet = wb.Sheets[wb.SheetNames[0]!]!;
@@ -71,29 +73,36 @@ function Bulk() {
     const batchId = crypto.randomUUID();
     const out: typeof results = [];
     const format = template.file_type as "docx" | "pdf";
+    const padWidth = Math.max(3, String(rows.length).length);
     for (let i = 0; i < rows.length; i++) {
       const values = toValues(rows[i]!, fields);
       const first = fields.map((f) => values[f.key]).find((v) => v?.trim());
       const title = `${template.name} — ${first || `Row ${i + 1}`}`;
-      const name = `${String(i + 1).padStart(3, "0")}_${safeFileName(first || "row")}.${format}`;
+      const name = `${String(i + 1).padStart(padWidth, "0")}_${safeFileName(first || "row")}.${format}`;
+      const key = `${i}-${name}`;
       const miss = missingRequired(fields, values);
-      if (miss.length) { out.push({ name, error: `Missing ${miss.join(", ")}` }); }
+      if (miss.length) { out.push({ key, name, error: `Missing ${miss.join(", ")}` }); }
       else {
         try {
           const blob = await fillTemplate(format, buffer.slice(0), fields, values);
           await saveGeneratedDocument({ userId: me.user.id, templateId: template.id, templateName: template.name, title, format, blob, data: values, batchId });
           z.file(name, blob);
-          out.push({ name, blob });
-        } catch (e) { out.push({ name, error: e instanceof Error ? e.message : "Failed" }); }
+          out.push({ key, name, blob });
+        } catch (e) { out.push({ key, name, error: e instanceof Error ? e.message : "Failed" }); }
       }
       setProgress(Math.round(((i + 1) / rows.length) * 100));
       setResults([...out]);
     }
     const ok = out.filter((r) => r.blob).length;
-    await logActivity("Bulk generated", "batch", batchId, { template: template.name, count: ok, failed: out.length - ok });
+    const audit = await logActivity("Bulk generated", "batch", batchId, { template: template.name, count: ok, failed: out.length - ok });
     if (ok) setZip(await z.generateAsync({ type: "blob" }));
-    toast.success(`${ok} of ${rows.length} documents generated`);
+    if (audit.error) {
+      toast.warning(`${ok} of ${rows.length} documents generated, but activity logging failed.`);
+    } else {
+      toast.success(`${ok} of ${rows.length} documents generated`);
+    }
     qc.invalidateQueries({ queryKey: ["documents"] });
+    qc.invalidateQueries({ queryKey: ["dashboard"] });
   }
 
   return (
@@ -147,7 +156,7 @@ function Bulk() {
           <Panel title="3. Results">
             <ul className="divide-y text-sm">
               {results.map((r) => (
-                <li key={r.name} className="flex items-center justify-between py-2">
+                <li key={r.key} className="flex items-center justify-between py-2">
                   <span>{r.name}</span>
                   {r.blob ? <Button size="sm" variant="ghost" onClick={() => downloadBlob(r.blob!, r.name)}><Download /> Download</Button>
                     : <span className="text-destructive">{r.error}</span>}

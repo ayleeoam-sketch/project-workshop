@@ -1,7 +1,7 @@
 import { Link, useNavigate, useRouterState } from "@tanstack/react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
-import { meQuery } from "@/lib/data";
+import { meQuery, settingsQuery } from "@/lib/data";
 import { useState, type ReactNode } from "react";
 import {
   LayoutDashboard, FilePlus2, FileStack, Layers, FolderOpen, Users, History, Settings, Menu, X, LogOut,
@@ -65,6 +65,8 @@ function NavList({ onNavigate }: { onNavigate?: () => void }) {
 export function AppShell({ children }: { children: ReactNode }) {
   const [open, setOpen] = useState(false);
   const { data: me } = useQuery(meQuery);
+  const { data: settings } = useQuery(settingsQuery);
+  const businessName = settings?.business_name?.trim() || "AY-LEE INTEGRATED VENTURES";
   const queryClient = useQueryClient();
   const navigate = useNavigate();
   const name = me?.profile?.full_name || me?.user.email || "";
@@ -80,7 +82,7 @@ export function AppShell({ children }: { children: ReactNode }) {
       <aside className="fixed inset-y-0 left-0 z-30 hidden w-64 flex-col bg-sidebar lg:flex">
         <Brand />
         <NavList />
-        <p className="px-5 py-5 text-[11px] text-sidebar-foreground/50">AY-LEE INTEGRATED VENTURES</p>
+        <p className="px-5 py-5 text-[11px] text-sidebar-foreground/50">{businessName}</p>
       </aside>
 
       {open && (
@@ -105,7 +107,7 @@ export function AppShell({ children }: { children: ReactNode }) {
           <button aria-label="Open menu" className="lg:hidden" onClick={() => setOpen(true)}>
             <Menu className="h-5 w-5" />
           </button>
-          <p className="hidden text-sm text-muted-foreground lg:block">AY-LEE INTEGRATED VENTURES</p>
+          <p className="hidden text-sm text-muted-foreground lg:block">{businessName}</p>
           <div className="flex items-center gap-3">
             <div className="text-right leading-tight">
               <p className="text-sm font-semibold">{name}</p>

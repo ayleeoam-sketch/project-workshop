@@ -4,6 +4,7 @@
 // For user-authenticated queries (with RLS), use the auth middleware instead.
 import { createClient } from '@supabase/supabase-js';
 import type { Database } from './types';
+import { createMockSupabaseClient } from './mock';
 
 function isNewSupabaseApiKey(value: string): boolean {
   return value.startsWith('sb_publishable_') || value.startsWith('sb_secret_');
@@ -29,7 +30,16 @@ function createSupabaseFetch(supabaseKey: string): typeof fetch {
   };
 }
 
+function isServerProductionRuntime(): boolean {
+  if (import.meta.env.PROD) return true;
+  if (typeof process !== 'undefined' && process.env['NODE_ENV'] === 'production') return true;
+  return false;
+}
+
 function createSupabaseAdminClient() {
+  if (typeof window !== 'undefined') {
+    throw new Error('supabaseAdmin cannot be initialized in a browser environment.');
+  }
   const SUPABASE_URL = process.env['SUPABASE_URL'];
   const SUPABASE_SERVICE_ROLE_KEY = process.env['SUPABASE_SERVICE_ROLE_KEY'];
 
@@ -38,9 +48,11 @@ function createSupabaseAdminClient() {
       ...(!SUPABASE_URL ? ['SUPABASE_URL'] : []),
       ...(!SUPABASE_SERVICE_ROLE_KEY ? ['SUPABASE_SERVICE_ROLE_KEY'] : []),
     ];
-    const message = `Missing Supabase environment variable(s): ${missing.join(', ')}. Connect Supabase in Lovable Cloud.`;
-    console.error(`[Supabase] ${message}`);
-    throw new Error(message);
+    if (isServerProductionRuntime()) {
+      throw new Error(`Missing required server-side Supabase environment variable(s): ${missing.join(', ')}.`);
+    }
+    console.warn(`[Supabase Admin] Missing environment variable(s): ${missing.join(', ')} — using non-production in-memory mock client.`);
+    return createMockSupabaseClient<ReturnType<typeof createClient<Database>>>();
   }
 
   return createClient<Database>(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, {

@@ -353,6 +353,24 @@ export type Database = {
       }
       is_active_user: { Args: { _user_id: string }; Returns: boolean }
       is_admin: { Args: { _user_id: string }; Returns: boolean }
+      set_user_role_atomic: {
+        Args: {
+          _new_role: Database["public"]["Enums"]["app_role"]
+          _user_id: string
+        }
+        Returns: undefined
+      }
+      set_user_status_atomic: {
+        Args: {
+          _status: string
+          _user_id: string
+        }
+        Returns: undefined
+      }
+      try_cast_uuid: {
+        Args: { _value: string }
+        Returns: string | null
+      }
     }
     Enums: {
       app_role: "admin" | "staff"

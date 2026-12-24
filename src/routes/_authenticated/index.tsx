@@ -14,7 +14,7 @@ export const Route = createFileRoute("/_authenticated/")({
 
 function Dashboard() {
   const { data: me } = useQuery(meQuery);
-  const { data } = useQuery({
+  const { data, error: loadError } = useQuery({
     queryKey: ["dashboard"],
     queryFn: async () => {
       const today = new Date(); today.setHours(0, 0, 0, 0);
@@ -26,6 +26,8 @@ function Dashboard() {
         supabase.from("generated_documents").select("id,title,format,created_at,template_name").order("created_at", { ascending: false }).limit(5),
         supabase.from("templates").select("id,name,status,created_at").order("created_at", { ascending: false }).limit(4),
       ]);
+      const err = t.error ?? d.error ?? dt.error ?? s.error ?? recentDocs.error ?? recentTpl.error;
+      if (err) throw new Error(err.message);
       return { templates: t.count ?? 0, docs: d.count ?? 0, today: dt.count ?? 0, staff: s.count ?? 0, recentDocs: recentDocs.data ?? [], recentTpl: recentTpl.data ?? [] };
     },
   });
@@ -49,6 +51,11 @@ function Dashboard() {
         description="Here's what's happening with your documents."
         actions={<Button asChild><Link to="/generate"><FilePlus2 /> New document</Link></Button>}
       />
+      {loadError && (
+        <div className="mb-6 rounded-xl border border-destructive/40 bg-destructive/10 px-4 py-3 text-sm text-destructive">
+          Failed to load dashboard data: {loadError instanceof Error ? loadError.message : "Unknown error"}
+        </div>
+      )}
       <div className={`grid gap-4 sm:grid-cols-2 ${me?.isAdmin ? "xl:grid-cols-4" : "xl:grid-cols-3"}`}>
         {stats.map(({ label, value, icon: Icon }) => (
           <div key={label} className="rounded-2xl border bg-card p-5 shadow-card">
