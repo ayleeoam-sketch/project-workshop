@@ -2,7 +2,17 @@
 // Nothing here modifies a template or saves fields automatically — an admin must
 // review, edit, and confirm suggestions before saving.
 
+import { analyzeFieldSmartFit } from "./docx-layout-analysis";
 import type { ImageFieldConfig } from "./image-fields";
+import type { TextFitConfig } from "./text-fit";
+
+/** Optional reference to an existing embedded DOCX image for in-place replacement. */
+export interface SourceDocxObjectRef {
+  partName: string;
+  rId: string;
+  mediaPath: string;
+  placement: "inline" | "floating";
+}
 
 /** UI-level field types supported across forms, detection, and manual placement. */
 export type FieldType =
@@ -36,6 +46,8 @@ export interface PdfPosition {
   input_kind?: FieldType | undefined; // Preserves extended field types on existing DB constraint
   placeholder_text?: string | undefined; // Original text/placeholder matched or replaced in DOCX/PDF
   image_config?: ImageFieldConfig | undefined; // Dimensions, fit, align, max size, and accepted formats for image fields
+  text_fit?: TextFitConfig | undefined; // Intelligent text-fitting, font-size range, wrapping, alignment, and character limit rules
+  source_object?: SourceDocxObjectRef | undefined; // Links image fields to existing embedded DOCX drawing relationships
 }
 
 export interface FieldSuggestion {
@@ -479,10 +491,40 @@ export async function analyseDocx(buffer: ArrayBuffer) {
     }
   }
 
+  const enrichedSuggestions = baseSuggestions.map((s) => {
+    if (s.field_type === "image" || s.field_type === "checkbox") return s;
+    const candidateTokens = [
+      ...(s.rawMatch ? [s.rawMatch] : []),
+      `{{${s.key}}}`,
+      `{{${s.label}}}`,
+    ];
+    const analysis = analyzeFieldSmartFit(zip, {
+      key: s.key,
+      label: s.label,
+      fieldType: s.field_type,
+      tokens: candidateTokens,
+    });
+    return {
+      ...s,
+      position: s.position ?? {
+        page: 1,
+        x: 0,
+        y: 0,
+        size: analysis.layout.fontSizePt,
+        width: Math.round(analysis.layout.availableWidthPt),
+        height: Math.round(analysis.layout.availableHeightPt),
+        source: "auto" as const,
+        input_kind: s.field_type,
+        placeholder_text: s.rawMatch,
+        text_fit: analysis.textFit,
+      },
+    };
+  });
+
   return {
     text: allLines.join("\n"),
     lines: allLines,
-    suggestions: baseSuggestions,
+    suggestions: enrichedSuggestions,
   };
 }
 

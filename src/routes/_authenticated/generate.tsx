@@ -2,7 +2,7 @@ import { createFileRoute, Link } from "@tanstack/react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 import { toast } from "sonner";
-import { Download } from "lucide-react";
+import { AlertTriangle, Download } from "lucide-react";
 import { PageHeader, Panel, SelectBox, EmptyState } from "@/components/app/ui";
 import { FieldInput } from "@/components/app/FieldInput";
 import { DocPreview } from "@/components/app/DocPreview";
@@ -10,7 +10,14 @@ import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
 import { supabase } from "@/integrations/supabase/client";
 import { downloadFromStorage, fetchTemplateFields, logActivity, meQuery, saveGeneratedDocument } from "@/lib/data";
-import { downloadBlob, fillTemplate, missingRequired, safeFileName } from "@/lib/generate";
+import {
+  collectTextFitWarnings,
+  downloadBlob,
+  enrichFieldsWithDocxLayout,
+  fillTemplate,
+  missingRequired,
+  safeFileName,
+} from "@/lib/generate";
 import { sanitizeDocumentDataForStorage } from "@/lib/image-fields";
 import { pageHead } from "@/lib/seo";
 
@@ -31,33 +38,65 @@ function Generate() {
   const { data: bundle } = useQuery({
     queryKey: ["template-bundle", templateId, template?.storage_path],
     enabled: !!template,
+    staleTime: 0,
+    refetchOnMount: "always",
     queryFn: async () => {
-      const [fields, file] = await Promise.all([fetchTemplateFields(template!.id), downloadFromStorage("templates", template!.storage_path)]);
-      return { fields, buffer: await file.arrayBuffer() };
+      const [rawFields, file] = await Promise.all([
+        fetchTemplateFields(template!.id),
+        downloadFromStorage("templates", template!.storage_path),
+      ]);
+      const buffer = await file.arrayBuffer();
+      const fields =
+        template!.file_type === "docx"
+          ? await enrichFieldsWithDocxLayout(buffer, rawFields)
+          : rawFields;
+      return { fields, buffer };
     },
   });
   const [values, setValues] = useState<Record<string, string>>({});
   const [preview, setPreview] = useState<Blob | null>(null);
+  const [previewError, setPreviewError] = useState<string | null>(null);
   const [tried, setTried] = useState(false);
   const [busy, setBusy] = useState(false);
 
-  useEffect(() => { setValues({}); setPreview(null); setTried(false); }, [templateId]);
+  useEffect(() => { setValues({}); setPreview(null); setPreviewError(null); setTried(false); }, [templateId]);
 
   useEffect(() => {
     if (!bundle || !template) return;
+    let cancelled = false;
     const t = setTimeout(async () => {
-      try { setPreview(await fillTemplate(template.file_type, bundle.buffer, bundle.fields, values)); }
-      catch (e) { console.error(e); }
+      try {
+        const nextBlob = await fillTemplate(template.file_type, bundle.buffer, bundle.fields, values);
+        if (!cancelled) {
+          setPreviewError(null);
+          setPreview(nextBlob);
+        }
+      } catch (e) {
+        console.error(e);
+        if (!cancelled) {
+          setPreview(null);
+          setPreviewError(e instanceof Error ? e.message : "Could not build live preview.");
+        }
+      }
     }, 600);
-    return () => clearTimeout(t);
+    return () => {
+      cancelled = true;
+      clearTimeout(t);
+    };
   }, [bundle, values, template]);
 
   const missing = bundle ? missingRequired(bundle.fields, values) : [];
+  const fitWarnings = bundle ? collectTextFitWarnings(bundle.fields, values) : [];
+  const blockingWarnings = fitWarnings.filter((w) => w.strict);
 
   async function generate() {
     if (!bundle || !template || !me) return;
     setTried(true);
     if (missing.length) { toast.error(`Please fill: ${missing.join(", ")}`); return; }
+    if (blockingWarnings.length) {
+      toast.error(`Shorten text to fit: ${blockingWarnings.map((w) => w.label).join(", ")}`);
+      return;
+    }
     setBusy(true);
     try {
       const blob = await fillTemplate(template.file_type, bundle.buffer, bundle.fields, values);
@@ -105,23 +144,96 @@ function Generate() {
           </SelectBox>
           {template && !bundle && <p className="text-sm text-muted-foreground">Loading template…</p>}
           {bundle && bundle.fields.length === 0 && <p className="text-sm text-muted-foreground">This template has no confirmed fields yet.</p>}
-          {bundle && (
-            <div className="grid gap-4 sm:grid-cols-2">
-              {bundle.fields.map((f) => (
-                <FieldInput key={f.key} field={f} value={values[f.key] ?? ""} invalid={tried && missing.includes(f.label)}
-                  onChange={(v) => setValues((s) => ({ ...s, [f.key]: v }))} />
-              ))}
+          {bundle && (() => {
+            const textFields = bundle.fields.filter((f) => f.field_type !== "image");
+            const imageFields = bundle.fields.filter((f) => f.field_type === "image");
+            return (
+              <div className="space-y-6">
+                {textFields.length > 0 && (
+                  <div className="space-y-3">
+                    {imageFields.length > 0 && (
+                      <h3 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                        Document details
+                      </h3>
+                    )}
+                    <div className="grid gap-4 sm:grid-cols-2">
+                      {textFields.map((f) => (
+                        <FieldInput
+                          key={f.key}
+                          field={f}
+                          value={values[f.key] ?? ""}
+                          invalid={tried && missing.includes(f.label)}
+                          onChange={(v) => setValues((s) => ({ ...s, [f.key]: v }))}
+                        />
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {imageFields.length > 0 && (
+                  <div className="space-y-3 border-t pt-5">
+                    <h3 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                      Images &amp; embedded objects
+                    </h3>
+                    <div className="grid gap-4">
+                      {imageFields.map((f) => (
+                        <FieldInput
+                          key={f.key}
+                          field={f}
+                          value={values[f.key] ?? ""}
+                          invalid={tried && missing.includes(f.label)}
+                          onChange={(v) => setValues((s) => ({ ...s, [f.key]: v }))}
+                        />
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+          {bundle && fitWarnings.length > 0 && (
+            <div
+              role="status"
+              className="mt-4 space-y-1 rounded-lg border border-warning/40 bg-warning/10 px-3 py-2.5 text-xs text-warning"
+            >
+              <p className="flex items-center gap-1.5 font-semibold">
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                <span>
+                  {blockingWarnings.length > 0
+                    ? "Text exceeds strict boundary limit"
+                    : "Text overflow warning"}
+                </span>
+              </p>
+              <ul className="list-disc space-y-0.5 pl-5">
+                {fitWarnings.map((w) => (
+                  <li key={w.key}>
+                    <strong className="font-medium">{w.label}:</strong> {w.message}
+                  </li>
+                ))}
+              </ul>
             </div>
           )}
           {bundle && (
             <div className="mt-6">
-              <Button onClick={generate} disabled={busy}><Download /> {busy ? "Generating…" : `Generate ${template!.file_type.toUpperCase()}`}</Button>
-              <p className="mt-2 text-xs text-muted-foreground">Output keeps the original {template!.file_type.toUpperCase()} format. Converting Word templates to PDF is not available yet.</p>
+              <Button onClick={generate} disabled={busy || blockingWarnings.length > 0}>
+                <Download /> {busy ? "Generating…" : `Generate ${template!.file_type.toUpperCase()}`}
+              </Button>
+              <p className="mt-2 text-xs text-muted-foreground">Downloaded files keep their original {template!.file_type.toUpperCase()} format.</p>
             </div>
           )}
         </Panel>
         <Panel title="2. Live preview">
-          <DocPreview blob={preview} fileType={template?.file_type ?? "docx"} />
+          {previewError ? (
+            <div
+              role="alert"
+              className="flex items-start gap-2 rounded-lg border border-destructive/40 bg-destructive/10 px-4 py-3 text-sm text-destructive"
+            >
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+              <span>{previewError}</span>
+            </div>
+          ) : (
+            <DocPreview blob={preview} fileType={template?.file_type ?? "docx"} templateId={template?.id} />
+          )}
         </Panel>
       </div>
     </>

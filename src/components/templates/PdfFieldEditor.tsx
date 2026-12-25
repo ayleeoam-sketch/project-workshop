@@ -16,13 +16,13 @@ import {
   ZoomOut,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import type { DetectedPdfImageRegion } from "@/lib/document-objects";
 import { fillPdf } from "@/lib/generate";
 import { DEFAULT_IMAGE_FIELD_CONFIG, resolveImageConfig } from "@/lib/image-fields";
 import {
   applyScreenDragDelta,
   applyScreenResizeDelta,
   pdfPositionToPercentRect,
-  screenPointToPdfPosition,
 } from "@/lib/pdf-coords";
 import {
   loadPdfjs,
@@ -41,6 +41,8 @@ interface PdfFieldEditorProps {
   viewMode: PreviewViewMode;
   previewValues: Record<string, string>;
   drawImageRequest?: number;
+  detectedImageRegions?: DetectedPdfImageRegion[];
+  onCreateFieldFromImageRegion?: (region: DetectedPdfImageRegion) => void;
   onViewModeChange: (mode: PreviewViewMode) => void;
   onActivePageChange: (page: number) => void;
   onSelectField: (index: number | null) => void;
@@ -87,6 +89,8 @@ export function PdfFieldEditor({
   viewMode,
   previewValues,
   drawImageRequest = 0,
+  detectedImageRegions = [],
+  onCreateFieldFromImageRegion,
   onViewModeChange,
   onActivePageChange,
   onSelectField,
@@ -125,6 +129,7 @@ export function PdfFieldEditor({
   const [textSpans, setTextSpans] = useState<PdfTextSpan[]>([]);
   const [tool, setTool] = useState<"select" | "place" | "draw-image">("select");
   const [drawDraft, setDrawDraft] = useState<{
+    kind: "image" | "text";
     startRelX: number;
     startRelY: number;
     currRelX: number;
@@ -443,14 +448,20 @@ export function PdfFieldEditor({
   }
 
   function handlePagePointerDown(e: React.PointerEvent<HTMLDivElement>) {
-    if (viewMode !== "fields" || tool !== "draw-image") return;
+    if (viewMode !== "fields" || (tool !== "draw-image" && tool !== "place")) return;
     const box = pageBoxRef.current?.getBoundingClientRect();
     if (!box) return;
     e.preventDefault();
     e.stopPropagation();
     const relX = Math.max(0, Math.min(1, (e.clientX - box.left) / Math.max(1, box.width)));
     const relY = Math.max(0, Math.min(1, (e.clientY - box.top) / Math.max(1, box.height)));
-    setDrawDraft({ startRelX: relX, startRelY: relY, currRelX: relX, currRelY: relY });
+    setDrawDraft({
+      kind: tool === "draw-image" ? "image" : "text",
+      startRelX: relX,
+      startRelY: relY,
+      currRelX: relX,
+      currRelY: relY,
+    });
   }
 
   useEffect(() => {
@@ -469,33 +480,36 @@ export function PdfFieldEditor({
         const topRel = Math.min(current.startRelY, current.currRelY);
         const wRel = Math.abs(current.currRelX - current.startRelX);
         const hRel = Math.abs(current.currRelY - current.startRelY);
+        const isImageDraft = current.kind === "image";
+
+        const defaultW = isImageDraft ? DEFAULT_IMAGE_FIELD_CONFIG.width : 160;
+        const defaultH = isImageDraft ? DEFAULT_IMAGE_FIELD_CONFIG.height : 24;
 
         let pos: PdfPosition;
         if (wRel * pageDims.width < 12 || hRel * pageDims.height < 12) {
-          // Single click -> place default passport-size image placeholder centered at click.
-          const defW = DEFAULT_IMAGE_FIELD_CONFIG.width;
-          const defH = DEFAULT_IMAGE_FIELD_CONFIG.height;
-          const x = Math.max(0, Math.min(pageDims.width - defW, current.startRelX * pageDims.width - defW / 2));
+          // Single click -> place default-sized field box centered at click.
+          const x = Math.max(0, Math.min(pageDims.width - defaultW, current.startRelX * pageDims.width - defaultW / 2));
           const y = Math.max(
             0,
-            Math.min(pageDims.height - defH, pageDims.height - current.startRelY * pageDims.height - defH / 2),
+            Math.min(pageDims.height - defaultH, pageDims.height - current.startRelY * pageDims.height - defaultH / 2),
           );
           pos = {
             page: activePage,
             x: Math.round(x * 10) / 10,
             y: Math.round(y * 10) / 10,
             size: 11,
-            width: defW,
-            height: defH,
+            width: defaultW,
+            height: defaultH,
             pageWidth: Math.round(pageDims.width * 10) / 10,
             pageHeight: Math.round(pageDims.height * 10) / 10,
             source: "manual",
-            input_kind: "image",
-            image_config: { ...DEFAULT_IMAGE_FIELD_CONFIG },
+            ...(isImageDraft
+              ? { input_kind: "image" as const, image_config: { ...DEFAULT_IMAGE_FIELD_CONFIG } }
+              : {}),
           };
         } else {
           const w = Math.max(20, Math.round(wRel * pageDims.width * 10) / 10);
-          const h = Math.max(20, Math.round(hRel * pageDims.height * 10) / 10);
+          const h = Math.max(isImageDraft ? 20 : 14, Math.round(hRel * pageDims.height * 10) / 10);
           const x = Math.max(0, Math.min(pageDims.width - w, Math.round(leftRel * pageDims.width * 10) / 10));
           const y = Math.max(
             0,
@@ -511,16 +525,24 @@ export function PdfFieldEditor({
             pageWidth: Math.round(pageDims.width * 10) / 10,
             pageHeight: Math.round(pageDims.height * 10) / 10,
             source: "manual",
-            input_kind: "image",
-            image_config: {
-              ...DEFAULT_IMAGE_FIELD_CONFIG,
-              width: Math.round(w),
-              height: Math.round(h),
-            },
+            ...(isImageDraft
+              ? {
+                  input_kind: "image" as const,
+                  image_config: {
+                    ...DEFAULT_IMAGE_FIELD_CONFIG,
+                    width: Math.round(w),
+                    height: Math.round(h),
+                  },
+                }
+              : {}),
           };
         }
 
-        onPlaceImageField(pos);
+        if (isImageDraft) {
+          onPlaceImageField(pos);
+        } else {
+          onPlaceNewField(pos);
+        }
         setTool("select");
         return null;
       });
@@ -531,29 +553,11 @@ export function PdfFieldEditor({
       window.removeEventListener("pointermove", handleMove);
       window.removeEventListener("pointerup", handleUp);
     };
-  }, [drawDraft, activePage, pageDims.width, pageDims.height, onPlaceImageField]);
+  }, [drawDraft, activePage, pageDims.width, pageDims.height, onPlaceImageField, onPlaceNewField]);
 
-  function handleCanvasClick(e: React.MouseEvent<HTMLDivElement>) {
-    if (viewMode !== "fields" || tool === "draw-image") return;
-    if (tool !== "place") {
-      onSelectField(null);
-      return;
-    }
-    const box = pageBoxRef.current?.getBoundingClientRect();
-    if (!box) return;
-    const pos = screenPointToPdfPosition({
-      clientX: e.clientX,
-      clientY: e.clientY,
-      containerRect: box,
-      pageWidth: pageDims.width,
-      pageHeight: pageDims.height,
-      fieldWidth: 160,
-      fieldHeight: 22,
-      size: 11,
-      page: activePage,
-    });
-    onPlaceNewField({ ...pos, source: "manual" });
-    setTool("select");
+  function handleCanvasClick() {
+    if (viewMode !== "fields" || tool !== "select") return;
+    onSelectField(null);
   }
 
   function handleSpanMouseUp(span: PdfTextSpan) {
@@ -919,6 +923,51 @@ export function PdfFieldEditor({
                 </div>
               )}
 
+              {/* Detected embedded PDF image regions (strictly behind field overlays so text fields always win hit-testing) */}
+              {viewMode === "fields" && tool === "select" && onCreateFieldFromImageRegion && (
+                <div className="pointer-events-none absolute inset-0 z-[5]">
+                  {detectedImageRegions
+                    .filter((r) => r.page === activePage)
+                    .filter(
+                      (r) =>
+                        !pageFields.some(
+                          ({ field }) =>
+                            field.field_type === "image" &&
+                            field.position &&
+                            Math.abs(field.position.x - r.position.x) <= 6 &&
+                            Math.abs(field.position.y - r.position.y) <= 6,
+                        ),
+                    )
+                    .map((region) => {
+                      const rect = pdfPositionToPercentRect(
+                        region.position,
+                        pageDims.width,
+                        pageDims.height,
+                      );
+                      return (
+                        <button
+                          key={region.id}
+                          type="button"
+                          title={`Click to select "${region.label}" as an image field`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onCreateFieldFromImageRegion(region);
+                          }}
+                          style={{
+                            left: `${rect.left}%`,
+                            top: `${rect.top}%`,
+                            width: `${rect.width}%`,
+                            height: `${rect.height}%`,
+                          }}
+                          className="pointer-events-auto absolute cursor-pointer rounded-[2px] border border-dashed border-transparent transition-colors hover:border-primary/80 hover:bg-primary/10 focus-visible:border-primary focus-visible:outline-none"
+                        >
+                          <span className="sr-only">{region.label}</span>
+                        </button>
+                      );
+                    })}
+                </div>
+              )}
+
               {/* Separate field overlays above the original rendered PDF (Field placement mode only) */}
               {viewMode === "fields" &&
                 pageFields.map(({ field, index }) => {
@@ -935,6 +984,7 @@ export function PdfFieldEditor({
                       })
                     : null;
                   const scaledFontPx = Math.max(8, Math.min(28, (pos.size || 11) * ptToPxScale * 0.85));
+                  const textAlign = pos.text_fit?.textAlign ?? "left";
 
                   return (
                     <div
@@ -964,9 +1014,16 @@ export function PdfFieldEditor({
                         "absolute flex cursor-move overflow-hidden rounded-[3px] font-medium leading-none transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
                         isImage
                           ? "flex-col items-center justify-center gap-1 border-2 border-dashed p-1.5 text-center"
-                          : "items-center border px-1",
+                          : cn(
+                              "items-center border px-1",
+                              textAlign === "center"
+                                ? "justify-center"
+                                : textAlign === "right"
+                                  ? "justify-end"
+                                  : "justify-start",
+                            ),
                         isSelected
-                          ? "z-20 border-primary bg-primary/20 text-primary shadow-sm"
+                          ? "z-20 border-primary bg-primary/20 text-primary shadow-sm ring-1 ring-primary/40"
                           : "z-10 border-primary/60 bg-primary/10 text-foreground hover:border-primary hover:bg-primary/15",
                       )}
                     >
@@ -984,6 +1041,14 @@ export function PdfFieldEditor({
                         <span className="truncate pointer-events-none">
                           {isCheckbox ? "☐" : field.label || field.key}
                         </span>
+                      )}
+
+                      {isSelected && (
+                        <>
+                          <span className="pointer-events-none absolute left-0 top-0 h-1.5 w-1.5 rounded-br-[1px] bg-primary" />
+                          <span className="pointer-events-none absolute right-0 top-0 h-1.5 w-1.5 rounded-bl-[1px] bg-primary" />
+                          <span className="pointer-events-none absolute bottom-0 left-0 h-1.5 w-1.5 rounded-tr-[1px] bg-primary" />
+                        </>
                       )}
 
                       {/* Bottom-right resize handle */}

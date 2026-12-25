@@ -151,6 +151,7 @@ function TemplateManagerPage() {
       qc.invalidateQueries({ queryKey: ["templates"] }),
       qc.invalidateQueries({ queryKey: ["dashboard"] }),
       qc.invalidateQueries({ queryKey: ["template-bundle"] }),
+      qc.invalidateQueries({ queryKey: ["fields"] }),
     ]);
   }
 

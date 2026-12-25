@@ -4,12 +4,14 @@ import { useState } from "react";
 import { toast } from "sonner";
 import { FileSpreadsheet, Download } from "lucide-react";
 import { PageHeader, Panel, SelectBox, DataTable } from "@/components/app/ui";
+import { ImageFieldInput } from "@/components/app/ImageFieldInput";
 import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
 import { Progress } from "@/components/ui/progress";
 import { supabase } from "@/integrations/supabase/client";
 import { downloadFromStorage, fetchTemplateFields, logActivity, meQuery, saveGeneratedDocument, settingsQuery } from "@/lib/data";
 import { downloadBlob, fillTemplate, missingRequired, safeFileName, type FieldDef } from "@/lib/generate";
+import { isImageDataUrl, sanitizeDocumentDataForStorage } from "@/lib/image-fields";
 import { pageHead } from "@/lib/seo";
 
 export const Route = createFileRoute("/_authenticated/bulk")({
@@ -30,10 +32,17 @@ function Bulk() {
   });
   const [templateId, setTemplateId] = useState("");
   const template = templates?.find((t) => t.id === templateId);
-  const { data: fields } = useQuery({ queryKey: ["fields", templateId], enabled: !!templateId, queryFn: () => fetchTemplateFields(templateId) });
+  const { data: fields } = useQuery({
+    queryKey: ["fields", templateId],
+    enabled: !!templateId,
+    staleTime: 0,
+    refetchOnMount: "always",
+    queryFn: () => fetchTemplateFields(templateId),
+  });
   const [columns, setColumns] = useState<string[]>([]);
   const [rows, setRows] = useState<Record<string, string>[]>([]);
   const [mapping, setMapping] = useState<Record<string, string>>({});
+  const [sharedImages, setSharedImages] = useState<Record<string, string>>({});
   const [progress, setProgress] = useState<number | null>(null);
   const [results, setResults] = useState<{ key: string; name: string; blob?: Blob; error?: string }[]>([]);
   const [zip, setZip] = useState<Blob | null>(null);
@@ -60,12 +69,29 @@ function Bulk() {
   }
 
   const toValues = (row: Record<string, string>, fs: FieldDef[]) =>
-    Object.fromEntries(fs.map((f) => [f.key, mapping[f.key] ? row[mapping[f.key]!] ?? "" : ""]));
+    Object.fromEntries(
+      fs.map((f) => {
+        const colVal = mapping[f.key] ? (row[mapping[f.key]!] ?? "") : "";
+        if (f.field_type === "image") {
+          return [f.key, isImageDataUrl(colVal) ? colVal : (sharedImages[f.key] ?? "")];
+        }
+        return [f.key, colVal];
+      }),
+    );
 
   async function run() {
     if (!template || !fields || !me) return;
-    const unmapped = fields.filter((f) => f.required && !mapping[f.key]);
-    if (unmapped.length) { toast.error(`Map required fields: ${unmapped.map((f) => f.label).join(", ")}`); return; }
+    const unmapped = fields.filter((f) => {
+      if (!f.required) return false;
+      if (f.field_type === "image") {
+        return !mapping[f.key] && !isImageDataUrl(sharedImages[f.key] ?? "");
+      }
+      return !mapping[f.key];
+    });
+    if (unmapped.length) {
+      toast.error(`Provide or map required fields: ${unmapped.map((f) => f.label).join(", ")}`);
+      return;
+    }
     setProgress(0); setResults([]); setZip(null);
     const buffer = await (await downloadFromStorage("templates", template.storage_path)).arrayBuffer();
     const JSZip = (await import("jszip")).default;
@@ -76,7 +102,10 @@ function Bulk() {
     const padWidth = Math.max(3, String(rows.length).length);
     for (let i = 0; i < rows.length; i++) {
       const values = toValues(rows[i]!, fields);
-      const first = fields.map((f) => values[f.key]).find((v) => v?.trim());
+      const first = fields
+        .filter((f) => f.field_type !== "image")
+        .map((f) => values[f.key])
+        .find((v) => v?.trim());
       const title = `${template.name} — ${first || `Row ${i + 1}`}`;
       const name = `${String(i + 1).padStart(padWidth, "0")}_${safeFileName(first || "row")}.${format}`;
       const key = `${i}-${name}`;
@@ -85,7 +114,8 @@ function Bulk() {
       else {
         try {
           const blob = await fillTemplate(format, buffer.slice(0), fields, values);
-          await saveGeneratedDocument({ userId: me.user.id, templateId: template.id, templateName: template.name, title, format, blob, data: values, batchId });
+          const safeData = sanitizeDocumentDataForStorage(fields, values);
+          await saveGeneratedDocument({ userId: me.user.id, templateId: template.id, templateName: template.name, title, format, blob, data: safeData, batchId });
           z.file(name, blob);
           out.push({ key, name, blob });
         } catch (e) { out.push({ key, name, error: e instanceof Error ? e.message : "Failed" }); }
@@ -113,7 +143,21 @@ function Bulk() {
           <div className="grid gap-4 sm:grid-cols-2">
             <div>
               <Label htmlFor="tpl">Template</Label>
-              <SelectBox id="tpl" className="mt-2" value={templateId} onChange={(e) => { setTemplateId(e.target.value); setRows([]); setColumns([]); }}>
+              <SelectBox
+                id="tpl"
+                className="mt-2"
+                value={templateId}
+                onChange={(e) => {
+                  setTemplateId(e.target.value);
+                  setRows([]);
+                  setColumns([]);
+                  setMapping({});
+                  setSharedImages({});
+                  setResults([]);
+                  setZip(null);
+                  setProgress(null);
+                }}
+              >
                 <option value="">Select a template…</option>
                 {templates?.map((t) => <option key={t.id} value={t.id}>{t.name} ({t.file_type.toUpperCase()})</option>)}
               </SelectBox>
@@ -129,28 +173,78 @@ function Bulk() {
           </div>
         </Panel>
 
-        {rows.length > 0 && fields && (
-          <Panel title="2. Match columns to fields">
-            <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-              {fields.map((f) => (
-                <div key={f.key}>
-                  <Label>{f.label}{f.required && <span className="text-primary"> *</span>}</Label>
-                  <SelectBox className="mt-1.5" value={mapping[f.key] ?? ""} onChange={(e) => setMapping((m) => ({ ...m, [f.key]: e.target.value }))}>
-                    <option value="">— not mapped —</option>
-                    {columns.map((c) => <option key={c} value={c}>{c}</option>)}
-                  </SelectBox>
+        {rows.length > 0 && fields && (() => {
+          const textFields = fields.filter((f) => f.field_type !== "image");
+          const imageFields = fields.filter((f) => f.field_type === "image");
+          return (
+            <Panel title="2. Match columns & images to fields">
+              {textFields.length > 0 && (
+                <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+                  {textFields.map((f) => (
+                    <div key={f.key}>
+                      <Label>{f.label}{f.required && <span className="text-primary"> *</span>}</Label>
+                      <SelectBox className="mt-1.5" value={mapping[f.key] ?? ""} onChange={(e) => setMapping((m) => ({ ...m, [f.key]: e.target.value }))}>
+                        <option value="">— not mapped —</option>
+                        {columns.map((c) => <option key={c} value={c}>{c}</option>)}
+                      </SelectBox>
+                    </div>
+                  ))}
                 </div>
-              ))}
-            </div>
-            <h3 className="mb-2 mt-6 text-sm font-semibold">Preview (first 5 records)</h3>
-            <DataTable head={fields.map((f) => f.label)} rows={rows.slice(0, 5).map((r) => { const v = toValues(r, fields); return fields.map((f) => v[f.key] || <span className="text-muted-foreground">—</span>); })} />
-            <div className="mt-6 flex flex-wrap items-center gap-4">
-              <Button onClick={run} disabled={progress !== null && progress < 100}>Generate {rows.length} documents</Button>
-              {progress !== null && <div className="w-48"><Progress value={progress} /></div>}
-              {zip && <Button variant="outline" onClick={() => downloadBlob(zip, `${safeFileName(template!.name)}_batch.zip`)}><Download /> Download ZIP</Button>}
-            </div>
-          </Panel>
-        )}
+              )}
+
+              {imageFields.length > 0 && (
+                <div className="mt-6 space-y-4 border-t pt-5">
+                  <div className="space-y-1">
+                    <h3 className="text-sm font-semibold">Image fields</h3>
+                    <p className="text-xs text-muted-foreground">
+                      Upload a shared replacement image for every document in this batch (for example a company logo or official stamp), or optionally map a spreadsheet column containing image data URLs.
+                    </p>
+                  </div>
+                  <div className="grid gap-5 lg:grid-cols-2">
+                    {imageFields.map((f) => (
+                      <div key={f.key} className="space-y-2 rounded-lg border bg-muted/20 p-3">
+                        <ImageFieldInput
+                          field={f}
+                          value={sharedImages[f.key] ?? ""}
+                          onChange={(v) => setSharedImages((s) => ({ ...s, [f.key]: v }))}
+                        />
+                        <div>
+                          <Label className="text-[11px] text-muted-foreground">
+                            Optional spreadsheet column override
+                          </Label>
+                          <SelectBox className="mt-1 h-8 text-xs" value={mapping[f.key] ?? ""} onChange={(e) => setMapping((m) => ({ ...m, [f.key]: e.target.value }))}>
+                            <option value="">— use uploaded image above —</option>
+                            {columns.map((c) => <option key={c} value={c}>{c}</option>)}
+                          </SelectBox>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <h3 className="mb-2 mt-6 text-sm font-semibold">Preview (first 5 records)</h3>
+              <DataTable
+                head={fields.map((f) => f.label)}
+                rows={rows.slice(0, 5).map((r) => {
+                  const v = toValues(r, fields);
+                  return fields.map((f) => {
+                    const val = v[f.key] ?? "";
+                    if (f.field_type === "image") {
+                      return isImageDataUrl(val) ? "Image ready" : <span className="text-muted-foreground">—</span>;
+                    }
+                    return val || <span className="text-muted-foreground">—</span>;
+                  });
+                })}
+              />
+              <div className="mt-6 flex flex-wrap items-center gap-4">
+                <Button onClick={run} disabled={progress !== null && progress < 100}>Generate {rows.length} documents</Button>
+                {progress !== null && <div className="w-48"><Progress value={progress} /></div>}
+                {zip && <Button variant="outline" onClick={() => downloadBlob(zip, `${safeFileName(template!.name)}_batch.zip`)}><Download /> Download ZIP</Button>}
+              </div>
+            </Panel>
+          );
+        })()}
 
         {results.length > 0 && (
           <Panel title="3. Results">

@@ -521,7 +521,9 @@ async function rasterizeCroppedImageInBrowser(
   if (!ctx) return null;
 
   const img = new Image();
-  img.crossOrigin = "anonymous";
+  if (!dataUrl.startsWith("data:")) {
+    img.crossOrigin = "anonymous";
+  }
   await new Promise<void>((resolve, reject) => {
     const timer = window.setTimeout(() => reject(new Error("Image decode timed out")), 1500);
     img.onload = () => {

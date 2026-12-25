@@ -18,6 +18,7 @@ const SERVER_ENV_KEYS = [
   "DOCX_RENDER_WORKER_TOKEN",
   "DOCX_RENDER_TIMEOUT_MS",
   "DOCX_RENDER_MAX_MB",
+  "CLOUDCONVERT_API_KEY",
 ] as const;
 
 function loadDevServerEnv() {

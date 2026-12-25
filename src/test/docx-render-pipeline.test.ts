@@ -108,11 +108,14 @@ async function buildComplexDocx(): Promise<ArrayBuffer> {
   return zip.generateAsync({ type: "arraybuffer" });
 }
 
-describe("DOCX-to-PDF LibreOffice rendering pipeline", () => {
+const TEST_USER = "user-alpha";
+
+describe("DOCX-to-PDF rendering pipeline", () => {
   const originalEnv = { ...process.env };
 
   beforeEach(() => {
     clearDocxRenderCache();
+    delete process.env["CLOUDCONVERT_API_KEY"];
     delete process.env["DOCX_RENDER_WORKER_URL"];
     delete process.env["DOCX_RENDER_WORKER_TOKEN"];
     delete process.env["DOCX_RENDER_MAX_MB"];
@@ -148,28 +151,28 @@ describe("DOCX-to-PDF LibreOffice rendering pipeline", () => {
   });
 
   it("rejects empty, oversized, and invalid DOCX payloads", async () => {
-    const empty = await renderDocxToPdfServer(new Uint8Array(0));
+    const empty = await renderDocxToPdfServer(new Uint8Array(0), { userId: TEST_USER });
     expect(empty.ok).toBe(false);
     if (!empty.ok) expect(empty.engine).toBe("error");
 
-    const invalid = await renderDocxToPdfServer(new Uint8Array(64).fill(0x41));
+    const invalid = await renderDocxToPdfServer(new Uint8Array(64).fill(0x41), { userId: TEST_USER });
     expect(invalid.ok).toBe(false);
     if (!invalid.ok) expect(invalid.message).toMatch(/invalid docx/i);
 
     process.env["DOCX_RENDER_MAX_MB"] = "0.0001";
     const docx = new Uint8Array(await buildComplexDocx());
-    const oversized = await renderDocxToPdfServer(docx);
+    const oversized = await renderDocxToPdfServer(docx, { userId: TEST_USER });
     expect(oversized.ok).toBe(false);
     if (!oversized.ok) expect(oversized.message).toMatch(/limit/i);
   });
 
-  it("returns engine: 'unavailable' gracefully when neither worker nor local LibreOffice exists", async () => {
+  it("returns engine: 'unavailable' gracefully when neither CloudConvert nor LibreOffice exists", async () => {
     const docx = new Uint8Array(await buildComplexDocx());
-    const result = await renderDocxToPdfServer(docx);
+    const result = await renderDocxToPdfServer(docx, { userId: TEST_USER });
     expect(result.ok).toBe(false);
     if (!result.ok) {
       expect(result.engine).toBe("unavailable");
-      expect(result.message).toMatch(/DOCX_RENDER_WORKER_URL/i);
+      expect(result.message).toMatch(/CLOUDCONVERT_API_KEY/i);
     }
   });
 
@@ -193,8 +196,8 @@ describe("DOCX-to-PDF LibreOffice rendering pipeline", () => {
 
     // Concurrent identical requests -> single upstream fetch
     const [r1, r2] = await Promise.all([
-      renderDocxToPdfServer(docx),
-      renderDocxToPdfServer(docx),
+      renderDocxToPdfServer(docx, { userId: TEST_USER }),
+      renderDocxToPdfServer(docx, { userId: TEST_USER }),
     ]);
     expect(r1.ok).toBe(true);
     expect(r2.ok).toBe(true);
@@ -207,7 +210,7 @@ describe("DOCX-to-PDF LibreOffice rendering pipeline", () => {
     }
 
     // Subsequent identical request -> cache hit
-    const r3 = await renderDocxToPdfServer(docx);
+    const r3 = await renderDocxToPdfServer(docx, { userId: TEST_USER });
     expect(r3.ok).toBe(true);
     expect(fetchMock).toHaveBeenCalledTimes(1);
     if (r3.ok) expect(r3.cached).toBe(true);
@@ -290,8 +293,8 @@ describe("DOCX-to-PDF LibreOffice rendering pipeline", () => {
     expect(Object.keys(filledZip.files).some((k) => k.startsWith("word/media/"))).toBe(true);
 
     // Cache invalidation: original vs filled trigger 2 separate worker conversions
-    await renderDocxToPdfServer(new Uint8Array(originalBuf));
-    await renderDocxToPdfServer(filledBytes);
+    await renderDocxToPdfServer(new Uint8Array(originalBuf), { userId: TEST_USER });
+    await renderDocxToPdfServer(filledBytes, { userId: TEST_USER });
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
@@ -302,7 +305,7 @@ describe("DOCX-to-PDF LibreOffice rendering pipeline", () => {
     vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
       new Response("Internal error", { status: 500 }),
     );
-    const errRes = await renderDocxToPdfServer(docx);
+    const errRes = await renderDocxToPdfServer(docx, { userId: TEST_USER });
     expect(errRes.ok).toBe(false);
     if (!errRes.ok) {
       expect(errRes.engine).toBe("error");
@@ -315,7 +318,7 @@ describe("DOCX-to-PDF LibreOffice rendering pipeline", () => {
         headers: { "content-type": "text/html" },
       }),
     );
-    const badRes = await renderDocxToPdfServer(docx, { bypassCache: true });
+    const badRes = await renderDocxToPdfServer(docx, { userId: TEST_USER, bypassCache: true });
     expect(badRes.ok).toBe(false);
     if (!badRes.ok) {
       expect(badRes.message).toMatch(/invalid pdf/i);

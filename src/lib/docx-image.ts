@@ -23,6 +23,13 @@ export interface DocxImageInsertion {
   align: ImageAlignment;
   /** Accessible title/alt text for the inserted image. */
   altText: string;
+  /** Optional field label used when reporting missing placeholders. */
+  fieldLabel?: string | undefined;
+}
+
+export interface DocxImageInsertResult {
+  insertedCount: number;
+  missingLabels: string[];
 }
 
 function escapeAttr(s: string): string {
@@ -36,13 +43,13 @@ function escapeAttr(s: string): string {
 function ensureContentTypeForExt(zip: PizZip, ext: "png" | "jpg"): void {
   const file = zip.file("[Content_Types].xml");
   if (!file) return;
-  let xml = file.asText();
+  const xml = file.asText();
   const contentType = ext === "jpg" ? "image/jpeg" : "image/png";
-  const hasExt = new RegExp(`Extension=["']${ext === "jpg" ? "(?:jpe?g)" : "png"}["']`, "i").test(xml);
+  // Match the exact extension (e.g. "jpeg" does NOT satisfy a ".jpg" media filename).
+  const hasExt = new RegExp(`\\bExtension=["']${ext}["']`, "i").test(xml);
   if (hasExt) return;
   const tag = `<Default Extension="${ext}" ContentType="${contentType}"/>`;
-  xml = xml.replace("</Types>", `${tag}</Types>`);
-  zip.file("[Content_Types].xml", xml);
+  zip.file("[Content_Types].xml", xml.replace(/<\/(?:\w+:)?Types\s*>/, `${tag}$&`));
 }
 
 function relsPathForPart(partName: string): string {
@@ -159,25 +166,34 @@ function buildInlineDrawingXml(opts: {
 /**
  * Replaces image placeholder sentinels inside `<w:t>` text runs with valid
  * inline `<w:drawing>` OOXML nodes across body, tables, headers, and footers.
+ * Reports which uploaded image placeholders could not be found.
  */
-export function injectImagesIntoDocxZip(
+export function injectImagesIntoDocxZipDetailed(
   zip: PizZip,
   insertions: DocxImageInsertion[],
-): number {
-  if (insertions.length === 0) return 0;
+): DocxImageInsertResult {
+  if (insertions.length === 0) return { insertedCount: 0, missingLabels: [] };
 
   const partNames = Object.keys(zip.files).filter((name) =>
     /^word\/(document|header\d*|footer\d*)\.xml$/.test(name),
   );
-  if (partNames.length === 0) return 0;
+  if (partNames.length === 0) {
+    return {
+      insertedCount: 0,
+      missingLabels: insertions.map((ins, i) => ins.fieldLabel || ins.altText || `image_${i + 1}`),
+    };
+  }
 
   const drawingIdRef = { value: 0 };
   let totalInserted = 0;
+  const missingLabels: string[] = [];
 
   for (let i = 0; i < insertions.length; i++) {
     const ins = insertions[i]!;
-    const mediaFileName = `aylee_img_${Date.now()}_${i + 1}.${ins.format}`;
+    const uniqueSuffix = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const mediaFileName = `aylee_img_${uniqueSuffix}_${i + 1}.${ins.format}`;
     let mediaWritten = false;
+    let insHits = 0;
 
     const widthEmu = Math.max(12700, Math.round(ins.placement.drawWidth * EMU_PER_POINT));
     const heightEmu = Math.max(12700, Math.round(ins.placement.drawHeight * EMU_PER_POINT));
@@ -189,7 +205,7 @@ export function injectImagesIntoDocxZip(
       if (!xml.includes(ins.sentinel)) continue;
 
       if (!mediaWritten) {
-        zip.file(`word/media/${mediaFileName}`, ins.bytes);
+        zip.file(`word/media/${mediaFileName}`, new Uint8Array(ins.bytes), { binary: true });
         ensureContentTypeForExt(zip, ins.format);
         mediaWritten = true;
       }
@@ -251,9 +267,25 @@ export function injectImagesIntoDocxZip(
         }
         zip.file(partName, xml);
         totalInserted += partHits;
+        insHits += partHits;
       }
+    }
+
+    if (insHits === 0) {
+      missingLabels.push(ins.fieldLabel || ins.altText || `image_${i + 1}`);
     }
   }
 
-  return totalInserted;
+  return { insertedCount: totalInserted, missingLabels };
+}
+
+/**
+ * Replaces image placeholder sentinels inside `<w:t>` text runs with valid
+ * inline `<w:drawing>` OOXML nodes across body, tables, headers, and footers.
+ */
+export function injectImagesIntoDocxZip(
+  zip: PizZip,
+  insertions: DocxImageInsertion[],
+): number {
+  return injectImagesIntoDocxZipDetailed(zip, insertions).insertedCount;
 }

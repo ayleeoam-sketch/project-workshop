@@ -1,21 +1,36 @@
 import { useCallback, useEffect, useState } from "react";
 import { Loader2, RefreshCw } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { requestDocxPdfPreview } from "@/lib/docx-render-client";
+import {
+  requestDocxPdfPreview,
+  type ActiveClientDocxEngine,
+} from "@/lib/docx-render-client";
 import { FaithfulDocxCanvas } from "./FaithfulDocxCanvas";
 import { PdfMultiPageViewer } from "./PdfMultiPageViewer";
 
 type DocxPreviewState =
   | { status: "idle" }
   | { status: "loading" }
-  | { status: "pdf"; buffer: ArrayBuffer; engine: "worker" | "libreoffice" }
+  | { status: "pdf"; buffer: ArrayBuffer; engine: ActiveClientDocxEngine }
   | { status: "fallback"; reason: string; retryable: boolean };
 
+function providerLabel(engine: ActiveClientDocxEngine): string {
+  return engine === "cloudconvert" ? "CloudConvert" : "LibreOffice";
+}
+
 /**
- * Renders generated DOCX (via LibreOffice -> PDF.js when configured, with an honest
- * isolated browser fallback) or PDF (via PDF.js multi-page Print-Layout viewer).
+ * Renders generated DOCX (via CloudConvert -> PDF.js, with optional LibreOffice
+ * fallback and honest browser fallback) or PDF (via PDF.js multi-page viewer).
  */
-export function DocPreview({ blob, fileType }: { blob: Blob | null; fileType: string }) {
+export function DocPreview({
+  blob,
+  fileType,
+  templateId,
+}: {
+  blob: Blob | null;
+  fileType: string;
+  templateId?: string | undefined;
+}) {
   const [docxState, setDocxState] = useState<DocxPreviewState>({ status: "idle" });
   const [retryTick, setRetryTick] = useState(0);
 
@@ -32,7 +47,10 @@ export function DocPreview({ blob, fileType }: { blob: Blob | null; fileType: st
     let cancelled = false;
     setDocxState({ status: "loading" });
 
-    requestDocxPdfPreview(blob, retryTick > 0 ? { bypassCache: true } : undefined)
+    requestDocxPdfPreview(blob, {
+      ...(templateId ? { templateId } : {}),
+      ...(retryTick > 0 ? { bypassCache: true } : {}),
+    })
       .then((res) => {
         if (cancelled) return;
         if (res.ok) {
@@ -42,7 +60,7 @@ export function DocPreview({ blob, fileType }: { blob: Blob | null; fileType: st
             status: "fallback",
             reason:
               res.engine === "unavailable"
-                ? "LibreOffice rendering worker is not connected in this environment."
+                ? "CloudConvert is not configured in this environment."
                 : res.message,
             retryable: true,
           });
@@ -52,7 +70,7 @@ export function DocPreview({ blob, fileType }: { blob: Blob | null; fileType: st
         if (!cancelled) {
           setDocxState({
             status: "fallback",
-            reason: "Could not reach the LibreOffice rendering service.",
+            reason: "Could not reach the document rendering service.",
             retryable: true,
           });
         }
@@ -61,7 +79,7 @@ export function DocPreview({ blob, fileType }: { blob: Blob | null; fileType: st
     return () => {
       cancelled = true;
     };
-  }, [blob, fileType, retryTick]);
+  }, [blob, fileType, templateId, retryTick]);
 
   if (!blob) {
     return (
@@ -88,7 +106,7 @@ export function DocPreview({ blob, fileType }: { blob: Blob | null; fileType: st
       <div className="flex h-[70vh] flex-col overflow-hidden rounded-xl border">
         <PdfMultiPageViewer
           data={docxState.buffer}
-          badgeLabel="Print-layout PDF preview via LibreOffice (downloaded file remains DOCX)"
+          badgeLabel={`Print-layout PDF preview via ${providerLabel(docxState.engine)} (downloaded file remains DOCX)`}
           emptyMessage="Preview appears here"
         />
       </div>
@@ -100,7 +118,7 @@ export function DocPreview({ blob, fileType }: { blob: Blob | null; fileType: st
       <div className="grid h-[70vh] place-items-center rounded-xl border bg-muted/40 text-sm text-muted-foreground">
         <div className="flex items-center gap-2">
           <Loader2 className="h-4 w-4 animate-spin text-primary" />
-          <span>Rendering print-layout DOCX preview…</span>
+          <span>Converting DOCX to print-layout PDF…</span>
         </div>
       </div>
     );
@@ -110,7 +128,7 @@ export function DocPreview({ blob, fileType }: { blob: Blob | null; fileType: st
     <div className="flex h-[70vh] flex-col overflow-hidden rounded-xl border">
       <div className="flex flex-wrap items-center justify-between gap-2 border-b bg-warning/10 px-3 py-1.5 text-xs text-foreground">
         <span>
-          Showing browser fallback preview ({docxState.reason} Downloaded file remains your original DOCX.)
+          Approximate browser preview — {docxState.reason} Downloaded file remains your original DOCX.
         </span>
         {docxState.retryable && (
           <Button
@@ -128,7 +146,7 @@ export function DocPreview({ blob, fileType }: { blob: Blob | null; fileType: st
       <div className="min-h-0 flex-1">
         <FaithfulDocxCanvas
           data={blob}
-          badgeLabel="Browser fallback preview (layout may differ slightly from Word)"
+          badgeLabel="Approximate browser preview (layout may differ from Word)"
           emptyMessage="Preview appears here"
         />
       </div>

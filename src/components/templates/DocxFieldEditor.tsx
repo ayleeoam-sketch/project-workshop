@@ -4,7 +4,10 @@ import { FaithfulDocxCanvas } from "@/components/app/FaithfulDocxCanvas";
 import { PdfMultiPageViewer } from "@/components/app/PdfMultiPageViewer";
 import { Button } from "@/components/ui/button";
 import { extractDocxStructure, type DocxBlock } from "@/lib/docx-edit";
-import { requestDocxPdfPreview } from "@/lib/docx-render-client";
+import {
+  requestDocxPdfPreview,
+  type ActiveClientDocxEngine,
+} from "@/lib/docx-render-client";
 import { fillDocx } from "@/lib/generate";
 import { slugifyKey } from "@/lib/recognition";
 import type { TemplateFieldRecord } from "@/lib/templates";
@@ -14,6 +17,7 @@ export type PreviewViewMode = "original" | "fields" | "filled";
 
 interface DocxFieldEditorProps {
   buffer: ArrayBuffer;
+  templateId?: string | undefined;
   fields: TemplateFieldRecord[];
   selectedIndex: number | null;
   viewMode: PreviewViewMode;
@@ -27,8 +31,12 @@ interface DocxFieldEditorProps {
 type RenderState =
   | { status: "idle" }
   | { status: "converting" }
-  | { status: "pdf"; pdfBuffer: ArrayBuffer; engine: "worker" | "libreoffice"; cached: boolean }
+  | { status: "pdf"; pdfBuffer: ArrayBuffer; engine: ActiveClientDocxEngine; cached: boolean }
   | { status: "fallback"; reason: string };
+
+function providerLabel(engine: ActiveClientDocxEngine): string {
+  return engine === "cloudconvert" ? "CloudConvert" : "LibreOffice";
+}
 
 const AREA_LABEL: Record<"header" | "body" | "footer", string> = {
   header: "Header",
@@ -74,10 +82,11 @@ function highlightTokens(
   });
 }
 
-function useLibreOfficePdf(
+function useDocxPdfRender(
   source: ArrayBuffer | Blob | null,
   enabled: boolean,
   retryTick: number,
+  templateId?: string,
 ): RenderState {
   const [state, setState] = useState<RenderState>({ status: "idle" });
 
@@ -90,7 +99,10 @@ function useLibreOfficePdf(
     let cancelled = false;
     setState({ status: "converting" });
 
-    requestDocxPdfPreview(source, retryTick > 0 ? { bypassCache: true } : undefined)
+    requestDocxPdfPreview(source, {
+      ...(templateId ? { templateId } : {}),
+      ...(retryTick > 0 ? { bypassCache: true } : {}),
+    })
       .then((res) => {
         if (cancelled) return;
         if (res.ok) {
@@ -105,7 +117,7 @@ function useLibreOfficePdf(
             status: "fallback",
             reason:
               res.engine === "unavailable"
-                ? "LibreOffice rendering worker is not connected in this environment."
+                ? "CloudConvert is not configured in this environment."
                 : res.message,
           });
         }
@@ -114,7 +126,7 @@ function useLibreOfficePdf(
         if (!cancelled) {
           setState({
             status: "fallback",
-            reason: "Could not reach the LibreOffice rendering service.",
+            reason: "Could not reach the document rendering service.",
           });
         }
       });
@@ -122,13 +134,14 @@ function useLibreOfficePdf(
     return () => {
       cancelled = true;
     };
-  }, [source, enabled, retryTick]);
+  }, [source, enabled, retryTick, templateId]);
 
   return state;
 }
 
 export function DocxFieldEditor({
   buffer,
+  templateId,
   fields,
   viewMode,
   previewValues,
@@ -150,12 +163,18 @@ export function DocxFieldEditor({
   const retryConversion = useCallback(() => setRetryTick((n) => n + 1), []);
   const knownKeys = useMemo(() => new Set(fields.map((f) => slugifyKey(f.key))), [fields]);
 
-  const originalPdfState = useLibreOfficePdf(
+  const originalPdfState = useDocxPdfRender(
     buffer,
     viewMode === "original" || (viewMode === "fields" && placementSubView === "page"),
     retryTick,
+    templateId,
   );
-  const filledPdfState = useLibreOfficePdf(filledBlob, viewMode === "filled" && !!filledBlob, retryTick);
+  const filledPdfState = useDocxPdfRender(
+    filledBlob,
+    viewMode === "filled" && !!filledBlob,
+    retryTick,
+    templateId,
+  );
 
   // Load structured text/tables lazily only when the user opens the fallback mapper sub-view.
   useEffect(() => {
@@ -348,7 +367,7 @@ export function DocxFieldEditor({
   const renderFallbackNotice = (reason: string) => (
     <div className="flex flex-wrap items-center justify-between gap-2 border-b bg-warning/10 px-3 py-1.5 text-xs text-foreground">
       <span>
-        Browser fallback preview — {reason} Original DOCX downloads are unaffected.
+        Approximate browser preview — {reason} Original DOCX downloads are unaffected.
       </span>
       <Button
         type="button"
@@ -358,7 +377,7 @@ export function DocxFieldEditor({
         onClick={retryConversion}
       >
         <RefreshCw className="h-3 w-3" />
-        Retry LibreOffice
+        Retry
       </Button>
     </div>
   );
@@ -371,7 +390,7 @@ export function DocxFieldEditor({
           <PdfMultiPageViewer
             data={originalPdfState.pdfBuffer}
             toolbarExtra={modeTabs}
-            badgeLabel="Print-layout PDF preview via LibreOffice (original DOCX preserved)"
+            badgeLabel={`Print-layout PDF preview via ${providerLabel(originalPdfState.engine)} (original DOCX preserved)`}
           />
         </div>
       );
@@ -385,7 +404,7 @@ export function DocxFieldEditor({
             <FaithfulDocxCanvas
               data={buffer}
               toolbarExtra={modeTabs}
-              badgeLabel="Browser fallback preview (layout may differ from Word)"
+              badgeLabel="Approximate browser preview (layout may differ from Word)"
             />
           </div>
         </div>
@@ -400,7 +419,7 @@ export function DocxFieldEditor({
         <div className="grid flex-1 place-items-center bg-muted/40 text-sm text-muted-foreground">
           <div className="flex items-center gap-2">
             <Loader2 className="h-4 w-4 animate-spin text-primary" />
-            <span>Converting DOCX to print-layout PDF via LibreOffice…</span>
+            <span>Converting DOCX to print-layout PDF…</span>
           </div>
         </div>
       </div>
@@ -431,7 +450,7 @@ export function DocxFieldEditor({
                 <span>
                   {filling
                     ? "Building filled DOCX copy with text and images…"
-                    : "Converting filled DOCX to print-layout PDF via LibreOffice…"}
+                    : "Converting filled DOCX to print-layout PDF…"}
                 </span>
               </div>
             </div>
@@ -447,7 +466,7 @@ export function DocxFieldEditor({
                 )}
               </>
             }
-            badgeLabel="Live filled print-layout preview via LibreOffice (downloaded file remains DOCX)"
+            badgeLabel={`Live filled print-layout preview via ${providerLabel(filledPdfState.engine)} (downloaded file remains DOCX)`}
           />
         ) : (
           <div className="flex h-full min-h-0 flex-col">
@@ -463,7 +482,7 @@ export function DocxFieldEditor({
                     )}
                   </>
                 }
-                badgeLabel="Live filled fallback preview (layout may differ from Word)"
+                badgeLabel="Approximate filled browser preview (layout may differ from Word)"
               />
             </div>
           </div>
@@ -488,7 +507,7 @@ export function DocxFieldEditor({
                 {placementSubSwitch}
               </>
             }
-            badgeLabel="Print-layout PDF — select text to convert into a DOCX placeholder"
+            badgeLabel={`Print-layout PDF via ${providerLabel(originalPdfState.engine)} — select text to convert into a DOCX placeholder`}
           />
         </div>
       );
@@ -510,7 +529,7 @@ export function DocxFieldEditor({
                   {placementSubSwitch}
                 </>
               }
-              badgeLabel="Select text to convert (browser fallback preview)"
+              badgeLabel="Select text to convert (approximate browser preview)"
             />
           </div>
         </div>
@@ -526,7 +545,7 @@ export function DocxFieldEditor({
         <div className="grid flex-1 place-items-center bg-muted/40 text-sm text-muted-foreground">
           <div className="flex items-center gap-2">
             <Loader2 className="h-4 w-4 animate-spin text-primary" />
-            <span>Converting DOCX to print-layout PDF via LibreOffice…</span>
+            <span>Converting DOCX to print-layout PDF…</span>
           </div>
         </div>
       </div>

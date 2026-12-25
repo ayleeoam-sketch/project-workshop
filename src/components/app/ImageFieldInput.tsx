@@ -55,10 +55,17 @@ export function ImageFieldInput({
 
   return (
     <div className="sm:col-span-2 space-y-1.5">
-      <Label htmlFor={id}>
-        {field.label}
-        {field.required && <span className="text-primary"> *</span>}
-      </Label>
+      <div className="flex flex-wrap items-baseline justify-between gap-2">
+        <Label htmlFor={id}>
+          {field.label}
+          {field.required && <span className="text-primary"> *</span>}
+        </Label>
+        <span className="text-[11px] text-muted-foreground">
+          {field.position?.source_object
+            ? `Replaces embedded image (${field.position.source_object.placement})`
+            : "Image upload"}
+        </span>
+      </div>
 
       <input
         ref={inputRef}

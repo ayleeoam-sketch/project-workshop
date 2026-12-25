@@ -155,6 +155,31 @@ export const templateFieldDraftSchema = z.object({
           acceptedFormats: z.array(z.enum(["jpg", "png", "webp"])).min(1),
         })
         .optional(),
+      source_object: z
+        .object({
+          partName: z.string().trim().min(1).max(200),
+          rId: z.string().trim().min(1).max(100),
+          mediaPath: z.string().trim().min(1).max(300),
+          placement: z.enum(["inline", "floating"]),
+        })
+        .optional(),
+      text_fit: z
+        .object({
+          smartAuto: z.boolean().optional(),
+          mode: z.enum(["auto-fit", "wrap", "wrap-auto-fit", "fixed", "clip"]),
+          minFontSize: z.number().positive().max(72),
+          maxFontSize: z.number().positive().max(72),
+          defaultFontSize: z.number().positive().max(72),
+          maxChars: z.number().int().positive().max(10_000).nullable(),
+          strictMaxChars: z.boolean(),
+          maxLines: z.number().int().positive().max(100).nullable(),
+          lineSpacing: z.number().positive().max(3.5),
+          wrap: z.boolean(),
+          textAlign: z.enum(["left", "center", "right"]),
+          verticalAlign: z.enum(["top", "middle", "bottom"]),
+          overflow: z.enum(["warn", "clip", "strict"]),
+        })
+        .optional(),
     })
     .nullable()
     .default(null),

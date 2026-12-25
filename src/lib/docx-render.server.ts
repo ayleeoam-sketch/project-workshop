@@ -1,14 +1,16 @@
-// Server-only DOCX-to-PDF rendering engine backed by LibreOffice (headless).
-// Supports either:
-//   1. A dedicated self-hosted Docker rendering worker (`DOCX_RENDER_WORKER_URL`), or
-//   2. A local `libreoffice` / `soffice` binary installed on the application host.
+// Server-only DOCX-to-PDF rendering engine.
+// Provider priority:
+//   1. CloudConvert API v2 (`CLOUDCONVERT_API_KEY`) — preferred provider.
+//   2. Self-hosted LibreOffice Docker worker (`DOCX_RENDER_WORKER_URL`) — optional fallback.
+//   3. Local `libreoffice` / `soffice` binary — optional fallback.
 //
 // Security notes:
-// - Uses `execFile` with `shell: false` (never shell interpolation).
-// - Isolates every request in a unique temporary directory with its own
-//   LibreOffice user profile (`-env:UserInstallation`) and deletes it in `finally`.
+// - Per-user cache isolation: cache keys and in-flight maps are scoped by
+//   `${userId}:${sha256}` so one user can never access another user's cached PDF.
+// - Never exposes API keys, signed upload/export URLs, or private storage links.
 // - Validates input DOCX ZIP magic bytes and output PDF `%PDF-` signature.
-// - Never reads caller-supplied URLs (worker URL comes strictly from `process.env`).
+// - Local LibreOffice fallback uses `execFile` with `shell: false`, isolated
+//   per-request temp directories, and cleanup in `finally`.
 
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
@@ -16,6 +18,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve, sep } from "node:path";
 import { promisify } from "node:util";
+import { CloudConvertError, convertDocxViaCloudConvert } from "./cloudconvert.server";
 
 const execFileAsync = promisify(execFile);
 
@@ -27,11 +30,12 @@ const MAX_TIMEOUT_MS = 120_000;
 const CACHE_MAX_ENTRIES = 24;
 const CACHE_TTL_MS = 15 * 60_000;
 
-export type DocxRenderEngine = "worker" | "libreoffice" | "unavailable";
+export type ActiveDocxRenderEngine = "cloudconvert" | "worker" | "libreoffice";
+export type DocxRenderEngine = ActiveDocxRenderEngine | "unavailable";
 
 export interface DocxPdfConversionSuccess {
   ok: true;
-  engine: "worker" | "libreoffice";
+  engine: ActiveDocxRenderEngine;
   cached: boolean;
   pdfBytes: Uint8Array;
   sha256: string;
@@ -47,9 +51,17 @@ export interface DocxPdfConversionFailure {
 
 export type DocxPdfConversionResult = DocxPdfConversionSuccess | DocxPdfConversionFailure;
 
+export interface RenderDocxOptions {
+  /** Authenticated user ID used to isolate cached PDFs per user. */
+  userId: string;
+  bypassCache?: boolean;
+  /** Optional poll interval override for tests. */
+  cloudConvertPollIntervalMs?: number;
+}
+
 interface CacheEntry {
   pdfBytes: Uint8Array;
-  engine: "worker" | "libreoffice";
+  engine: ActiveDocxRenderEngine;
   expiresAt: number;
 }
 
@@ -120,25 +132,25 @@ export function validateWorkerUrl(raw: string): URL {
   return parsed;
 }
 
-function getCached(key: string): CacheEntry | null {
-  const entry = pdfCache.get(key);
+function getCached(cacheKey: string): CacheEntry | null {
+  const entry = pdfCache.get(cacheKey);
   if (!entry) return null;
   if (Date.now() > entry.expiresAt) {
-    pdfCache.delete(key);
+    pdfCache.delete(cacheKey);
     return null;
   }
   // Refresh LRU order
-  pdfCache.delete(key);
-  pdfCache.set(key, entry);
+  pdfCache.delete(cacheKey);
+  pdfCache.set(cacheKey, entry);
   return entry;
 }
 
-function setCached(key: string, entry: CacheEntry): void {
+function setCached(cacheKey: string, entry: CacheEntry): void {
   if (pdfCache.size >= CACHE_MAX_ENTRIES) {
     const oldestKey = pdfCache.keys().next().value;
     if (oldestKey) pdfCache.delete(oldestKey);
   }
-  pdfCache.set(key, entry);
+  pdfCache.set(cacheKey, entry);
 }
 
 export function clearDocxRenderCache(): void {
@@ -273,8 +285,18 @@ async function convertViaLocalLibreOffice(
 
 export async function renderDocxToPdfServer(
   docxBytes: Uint8Array,
-  options?: { bypassCache?: boolean },
+  options: RenderDocxOptions,
 ): Promise<DocxPdfConversionResult> {
+  const userId = options?.userId?.trim();
+  if (!userId) {
+    return {
+      ok: false,
+      engine: "error",
+      message: "Authentication is required to convert DOCX documents.",
+      retryable: false,
+    };
+  }
+
   const maxBytes = getRenderMaxBytes();
   if (docxBytes.byteLength === 0) {
     return {
@@ -302,47 +324,98 @@ export async function renderDocxToPdfServer(
   }
 
   const sha256 = computeDocxSha256(docxBytes);
-  if (!options?.bypassCache) {
-    const cached = getCached(sha256);
+  const cacheKey = `${userId}:${sha256}`;
+
+  if (!options.bypassCache) {
+    const cached = getCached(cacheKey);
     if (cached) {
       return {
         ok: true,
         engine: cached.engine,
         cached: true,
-        pdfBytes: cached.pdfBytes,
+        pdfBytes: cached.pdfBytes.slice(),
         sha256,
         durationMs: 0,
       };
     }
   }
 
-  const existingJob = inFlight.get(sha256);
-  if (existingJob) {
+  const existingJob = inFlight.get(cacheKey);
+  if (existingJob && !options.bypassCache) {
     return existingJob;
   }
 
   const job = (async (): Promise<DocxPdfConversionResult> => {
     const started = Date.now();
     const timeoutMs = getRenderTimeoutMs();
+    const cloudConvertKey = process.env["CLOUDCONVERT_API_KEY"]?.trim();
     const rawWorkerUrl = process.env["DOCX_RENDER_WORKER_URL"]?.trim();
     const workerToken = process.env["DOCX_RENDER_WORKER_TOKEN"]?.trim();
 
+    let cloudConvertFailure: DocxPdfConversionFailure | null = null;
+
+    // 1. Preferred provider: CloudConvert API v2 (server-only import/upload workflow).
+    if (cloudConvertKey) {
+      try {
+        const pdfBytes = await convertDocxViaCloudConvert(docxBytes, {
+          apiKey: cloudConvertKey,
+          timeoutMs,
+          ...(options.cloudConvertPollIntervalMs !== undefined
+            ? { pollIntervalMs: options.cloudConvertPollIntervalMs }
+            : {}),
+        });
+        setCached(cacheKey, {
+          pdfBytes,
+          engine: "cloudconvert",
+          expiresAt: Date.now() + CACHE_TTL_MS,
+        });
+        return {
+          ok: true,
+          engine: "cloudconvert",
+          cached: false,
+          pdfBytes: pdfBytes.slice(),
+          sha256,
+          durationMs: Date.now() - started,
+        };
+      } catch (e) {
+        if (e instanceof CloudConvertError) {
+          cloudConvertFailure = {
+            ok: false,
+            engine: "error",
+            message: e.message,
+            retryable: e.retryable,
+          };
+        } else {
+          cloudConvertFailure = {
+            ok: false,
+            engine: "error",
+            message: e instanceof Error ? e.message : "CloudConvert conversion failed.",
+            retryable: true,
+          };
+        }
+        // If no fallback provider is configured, surface the CloudConvert error directly.
+      }
+    }
+
+    // 2. Optional fallback: self-hosted LibreOffice Docker worker.
     if (rawWorkerUrl) {
       let parsedUrl: URL;
       try {
         parsedUrl = validateWorkerUrl(rawWorkerUrl);
       } catch (e) {
-        return {
-          ok: false,
-          engine: "error",
-          message: e instanceof Error ? e.message : "Invalid rendering worker configuration.",
-          retryable: false,
-        };
+        return (
+          cloudConvertFailure ?? {
+            ok: false,
+            engine: "error",
+            message: e instanceof Error ? e.message : "Invalid rendering worker configuration.",
+            retryable: false,
+          }
+        );
       }
 
       try {
         const pdfBytes = await convertViaWorker(docxBytes, parsedUrl, timeoutMs, workerToken);
-        setCached(sha256, {
+        setCached(cacheKey, {
           pdfBytes,
           engine: "worker",
           expiresAt: Date.now() + CACHE_TTL_MS,
@@ -351,11 +424,14 @@ export async function renderDocxToPdfServer(
           ok: true,
           engine: "worker",
           cached: false,
-          pdfBytes,
+          pdfBytes: pdfBytes.slice(),
           sha256,
           durationMs: Date.now() - started,
         };
       } catch (e) {
+        if (cloudConvertFailure) {
+          return cloudConvertFailure;
+        }
         const isAbort = e instanceof Error && e.name === "AbortError";
         return {
           ok: false,
@@ -370,52 +446,60 @@ export async function renderDocxToPdfServer(
       }
     }
 
+    // 3. Optional fallback: local LibreOffice binary if installed on this host.
     const localBin = await detectLocalLibreOfficeBinary();
-    if (!localBin) {
-      return {
-        ok: false,
-        engine: "unavailable",
-        message:
-          "LibreOffice rendering service is not configured in this environment. Set DOCX_RENDER_WORKER_URL to enable Print-Layout PDF previews.",
-        retryable: false,
-      };
+    if (localBin) {
+      try {
+        const pdfBytes = await convertViaLocalLibreOffice(localBin, docxBytes, timeoutMs);
+        setCached(cacheKey, {
+          pdfBytes,
+          engine: "libreoffice",
+          expiresAt: Date.now() + CACHE_TTL_MS,
+        });
+        return {
+          ok: true,
+          engine: "libreoffice",
+          cached: false,
+          pdfBytes: pdfBytes.slice(),
+          sha256,
+          durationMs: Date.now() - started,
+        };
+      } catch (e) {
+        if (cloudConvertFailure) {
+          return cloudConvertFailure;
+        }
+        const timedOut =
+          typeof e === "object" && e !== null && "killed" in e && Boolean((e as { killed?: boolean }).killed);
+        return {
+          ok: false,
+          engine: "error",
+          message: timedOut
+            ? `LibreOffice conversion timed out after ${Math.round(timeoutMs / 1000)}s.`
+            : e instanceof Error
+              ? e.message
+              : "LibreOffice failed to convert the DOCX file.",
+          retryable: true,
+        };
+      }
     }
 
-    try {
-      const pdfBytes = await convertViaLocalLibreOffice(localBin, docxBytes, timeoutMs);
-      setCached(sha256, {
-        pdfBytes,
-        engine: "libreoffice",
-        expiresAt: Date.now() + CACHE_TTL_MS,
-      });
-      return {
-        ok: true,
-        engine: "libreoffice",
-        cached: false,
-        pdfBytes,
-        sha256,
-        durationMs: Date.now() - started,
-      };
-    } catch (e) {
-      const timedOut =
-        typeof e === "object" && e !== null && "killed" in e && Boolean((e as { killed?: boolean }).killed);
-      return {
-        ok: false,
-        engine: "error",
-        message: timedOut
-          ? `LibreOffice conversion timed out after ${Math.round(timeoutMs / 1000)}s.`
-          : e instanceof Error
-            ? e.message
-            : "LibreOffice failed to convert the DOCX file.",
-        retryable: true,
-      };
+    if (cloudConvertFailure) {
+      return cloudConvertFailure;
     }
+
+    return {
+      ok: false,
+      engine: "unavailable",
+      message:
+        "CloudConvert is not configured in this environment. Set CLOUDCONVERT_API_KEY in server secrets (or configure DOCX_RENDER_WORKER_URL for an optional LibreOffice worker).",
+      retryable: false,
+    };
   })();
 
-  inFlight.set(sha256, job);
+  inFlight.set(cacheKey, job);
   try {
     return await job;
   } finally {
-    inFlight.delete(sha256);
+    inFlight.delete(cacheKey);
   }
 }

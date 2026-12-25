@@ -1,10 +1,24 @@
-import { injectImagesIntoDocxZip, type DocxImageInsertion } from "./docx-image";
+import { injectImagesIntoDocxZipDetailed, type DocxImageInsertion } from "./docx-image";
+import { analyzeFieldSmartFit } from "./docx-layout-analysis";
+import {
+  applyTextFitPatchesToDocxZip,
+  replaceEmbeddedDocxImagesDetailed,
+  type DocxMediaReplacement,
+  type DocxTextFitPatch,
+} from "./docx-text-fit";
 import {
   isImageDataUrl,
   prepareImageForEmbedding,
   resolveImageConfig,
 } from "./image-fields";
-import { resolveFieldType, slugifyKey, type PdfPosition } from "./recognition";
+import { defaultDimensionsForType, resolveFieldType, slugifyKey, type PdfPosition } from "./recognition";
+import {
+  buildDocxSafeTextSegments,
+  fitTextInBox,
+  formatOverflowWarning,
+  resolveTextFitConfig,
+  type TextFitResult,
+} from "./text-fit";
 
 export interface FieldDef {
   key: string;
@@ -52,9 +66,98 @@ export function formatValue(field: FieldDef, raw: string) {
 }
 
 /**
- * Fill {{key}} text placeholders AND designated image placeholders in a DOCX.
+ * Enriches fields that have no manual override (or have `smartAuto: true`) with
+ * real cell widths, available space, original font sizes, and semantic profiles
+ * measured directly from the DOCX template package.
+ */
+export async function enrichFieldsWithDocxLayout(
+  template: ArrayBuffer,
+  fields: FieldDef[],
+): Promise<FieldDef[]> {
+  const PizZip = (await import("pizzip")).default;
+  const zip = new PizZip(template.slice(0));
+
+  return fields.map((f) => {
+    const type = resolveFieldType(f.field_type, f.position);
+    if (type === "image" || type === "checkbox") return f;
+    // Respect explicit manual Advanced Settings / legacy explicit text_fit overrides
+    if (f.position?.text_fit && f.position.text_fit.smartAuto !== true) return f;
+
+    const candidateTokens = [
+      ...(f.position?.placeholder_text ? [f.position.placeholder_text] : []),
+      `{{${f.key}}}`,
+      `{{${f.label}}}`,
+      `[${f.label}]`,
+    ];
+    const analysis = analyzeFieldSmartFit(zip, {
+      key: f.key,
+      label: f.label,
+      fieldType: type,
+      tokens: candidateTokens,
+    });
+
+    return {
+      ...f,
+      position: {
+        page: f.position?.page ?? 1,
+        x: f.position?.x ?? 0,
+        y: f.position?.y ?? 0,
+        size: analysis.layout.fontSizePt,
+        width: Math.round(analysis.layout.availableWidthPt),
+        height: Math.round(analysis.layout.availableHeightPt),
+        ...(f.position?.source ? { source: f.position.source } : {}),
+        input_kind: type,
+        ...(f.position?.placeholder_text
+          ? { placeholder_text: f.position.placeholder_text }
+          : {}),
+        text_fit: analysis.textFit,
+      },
+    };
+  });
+}
+
+/** Evaluates text-fit status for a single field without mutating anything. */
+export function evaluateFieldTextFit(field: FieldDef, rawValue: string): TextFitResult | null {
+  const type = resolveFieldType(field.field_type, field.position);
+  if (type === "image" || type === "checkbox") return null;
+  const defaults = defaultDimensionsForType(type);
+  const boxW = Math.max(16, field.position?.width ?? defaults.width);
+  const boxH = Math.max(12, field.position?.height ?? defaults.height);
+  const config = resolveTextFitConfig(field.position?.text_fit, type, field.position?.size);
+  const formatted = formatValue(field, rawValue);
+  return fitTextInBox(formatted, Math.max(8, boxW - 4), Math.max(6, boxH - 2), config);
+}
+
+/** Returns user-facing overflow warnings across all configured fields. */
+export function collectTextFitWarnings(
+  fields: FieldDef[],
+  values: Record<string, string>,
+): Array<{ key: string; label: string; message: string; strict: boolean }> {
+  const warnings: Array<{ key: string; label: string; message: string; strict: boolean }> = [];
+  for (const f of fields) {
+    const type = resolveFieldType(f.field_type, f.position);
+    if (type === "image" || type === "checkbox") continue;
+    const config = resolveTextFitConfig(f.position?.text_fit, type, f.position?.size);
+    const res = evaluateFieldTextFit(f, values[f.key] ?? "");
+    if (!res?.overflows) continue;
+    const msg = formatOverflowWarning(res, config.minFontSize, config.mode);
+    if (!msg) continue;
+    warnings.push({
+      key: f.key,
+      label: f.label || f.key,
+      message: msg,
+      strict: config.overflow === "strict" || (config.strictMaxChars && res.charsExceeded),
+    });
+  }
+  return warnings;
+}
+
+/**
+ * Fill {{key}} text placeholders AND designated/linked image objects in a DOCX.
  * Preserves Word logos, unrelated images, tables, borders, letterheads, headers,
- * footers, and styles. Never mutates the caller's ArrayBuffer.
+ * footers, and styles. Automatically runs layout-aware smart fitting on fields
+ * unless the user explicitly configured manual Advanced Settings. Never mutates
+ * the caller's ArrayBuffer.
  */
 export async function fillDocx(
   template: ArrayBuffer,
@@ -67,16 +170,21 @@ export async function fillDocx(
 
   const data: Record<string, string> = {};
   const imageInsertions: DocxImageInsertion[] = [];
+  const mediaReplacements: DocxMediaReplacement[] = [];
+  const textFitPatches: DocxTextFitPatch[] = [];
 
   for (const f of fields) {
     const type = resolveFieldType(f.field_type, f.position);
     if (type === "image") {
       const rawUrl = values[f.key] ?? "";
       if (!isImageDataUrl(rawUrl)) {
-        // Optional missing image -> clear placeholder cleanly
-        data[f.key] = "";
-        data[slugifyKey(f.key)] = "";
-        data[f.label.toLowerCase()] = "";
+        // Optional missing image: keep original embedded media intact if linked,
+        // or clear placeholder cleanly if placeholder-based.
+        if (!f.position?.source_object) {
+          data[f.key] = "";
+          data[slugifyKey(f.key)] = "";
+          data[f.label.toLowerCase()] = "";
+        }
         continue;
       }
 
@@ -85,8 +193,22 @@ export async function fillDocx(
         height: f.position?.height,
       });
       const prepared = await prepareImageForEmbedding(rawUrl, config);
-      const sentinel = `__AYLEE_IMG_${slugifyKey(f.key).toUpperCase()}_${imageInsertions.length}__`;
 
+      const srcObj = f.position?.source_object;
+      if (srcObj && (srcObj.mediaPath || (srcObj.partName && srcObj.rId))) {
+        mediaReplacements.push({
+          mediaPath: srcObj.mediaPath ?? "",
+          bytes: prepared.bytes,
+          format: prepared.format,
+          placement: prepared.placement,
+          partName: srcObj.partName,
+          rId: srcObj.rId,
+          fieldLabel: f.label || f.key,
+        });
+        continue;
+      }
+
+      const sentinel = `__AYLEE_IMG_${slugifyKey(f.key).toUpperCase()}_${imageInsertions.length}__`;
       imageInsertions.push({
         sentinel,
         bytes: prepared.bytes,
@@ -94,6 +216,7 @@ export async function fillDocx(
         placement: prepared.placement,
         align: config.align,
         altText: f.label || f.key,
+        fieldLabel: f.label || f.key,
       });
 
       data[f.key] = sentinel;
@@ -103,9 +226,116 @@ export async function fillDocx(
     }
 
     const formatted = formatValue(f, values[f.key] ?? "");
-    data[f.key] = formatted;
-    data[slugifyKey(f.key)] = formatted;
-    data[f.label.toLowerCase()] = formatted;
+    if (!formatted) {
+      data[f.key] = "";
+      data[slugifyKey(f.key)] = "";
+      data[f.label.toLowerCase()] = "";
+      continue;
+    }
+
+    const explicitManual =
+      Boolean(f.position?.text_fit) && f.position?.text_fit?.smartAuto !== true;
+
+    if (explicitManual) {
+      // Honor explicit manual Advanced Settings / legacy explicit text_fit config verbatim
+      const fitConfig = resolveTextFitConfig(f.position!.text_fit, type, f.position!.size);
+      const defaults = defaultDimensionsForType(type);
+      const boxW = Math.max(16, f.position!.width ?? defaults.width);
+      const boxH = Math.max(12, f.position!.height ?? defaults.height);
+      const innerW = Math.max(8, boxW - 4);
+      const innerH = Math.max(6, boxH - 2);
+      const fitRes = fitTextInBox(formatted, innerW, innerH, fitConfig);
+      const allowWrap =
+        fitConfig.mode === "wrap" ||
+        fitConfig.mode === "wrap-auto-fit" ||
+        (fitConfig.mode !== "auto-fit" && fitConfig.wrap);
+      const segments = buildDocxSafeTextSegments(
+        formatted,
+        innerW,
+        fitRes.fontSize,
+        allowWrap,
+      );
+      const sentinel = `__AYLEE_FIT_${slugifyKey(f.key).toUpperCase()}_${textFitPatches.length}__`;
+
+      textFitPatches.push({
+        sentinel,
+        text: formatted,
+        segments,
+        fontSizePt: fitRes.fontSize,
+        textAlign: fitConfig.textAlign,
+        verticalAlign: fitConfig.verticalAlign,
+        lineSpacing: fitConfig.lineSpacing,
+        clip: fitConfig.mode === "clip" || fitConfig.overflow === "clip",
+        widthPt: boxW,
+        heightPt: boxH,
+      });
+
+      data[f.key] = sentinel;
+      data[slugifyKey(f.key)] = sentinel;
+      data[f.label.toLowerCase()] = sentinel;
+    } else if (type !== "checkbox") {
+      // Automatic Smart Fit (default): analyze actual DOCX layout around this placeholder
+      const candidateTokens = [
+        ...(f.position?.placeholder_text ? [f.position.placeholder_text] : []),
+        `{{${f.key}}}`,
+        `{{${f.label}}}`,
+        `{{ ${f.key} }}`,
+      ];
+      const analysis = analyzeFieldSmartFit(zip, {
+        key: f.key,
+        label: f.label,
+        fieldType: type,
+        tokens: candidateTokens,
+      });
+      const boxW = Math.max(16, analysis.layout.availableWidthPt);
+      const boxH = Math.max(12, analysis.layout.availableHeightPt);
+      const innerW = Math.max(8, boxW - 4);
+      const innerH = Math.max(6, boxH - 2);
+      const fitRes = fitTextInBox(formatted, innerW, innerH, analysis.textFit);
+      const allowWrap =
+        analysis.textFit.mode === "wrap" ||
+        analysis.textFit.mode === "wrap-auto-fit" ||
+        (analysis.textFit.mode !== "auto-fit" && analysis.textFit.wrap);
+      const segments = buildDocxSafeTextSegments(
+        formatted,
+        innerW,
+        fitRes.fontSize,
+        allowWrap,
+      );
+      const needsShrink = fitRes.fontSize < analysis.layout.fontSizePt - 0.01;
+      const hasExplicitBreaks = segments.length > 1;
+      const needsWordWrapLock =
+        analysis.layout.inTableCell && (needsShrink || fitRes.lines.length > 1 || hasExplicitBreaks);
+
+      if (!needsShrink && !hasExplicitBreaks && !needsWordWrapLock) {
+        // Short/normal text already fits cleanly: insert directly with zero unnecessary XML mutation!
+        data[f.key] = formatted;
+        data[slugifyKey(f.key)] = formatted;
+        data[f.label.toLowerCase()] = formatted;
+      } else {
+        const sentinel = `__AYLEE_FIT_${slugifyKey(f.key).toUpperCase()}_${textFitPatches.length}__`;
+        textFitPatches.push({
+          sentinel,
+          text: formatted,
+          segments,
+          fontSizePt: fitRes.fontSize,
+          preserveFontSize: !needsShrink,
+          // Never overwrite original template alignment, spacing, or vertical align during Smart Fit
+          clip: analysis.layout.rowHeightRule === "exact",
+          lockTableLayout: needsWordWrapLock,
+          widthPt: boxW,
+          heightPt: boxH,
+        });
+
+        data[f.key] = sentinel;
+        data[slugifyKey(f.key)] = sentinel;
+        data[f.label.toLowerCase()] = sentinel;
+      }
+    } else {
+      data[f.key] = formatted;
+      data[slugifyKey(f.key)] = formatted;
+      data[f.label.toLowerCase()] = formatted;
+    }
   }
 
   const doc = new Docxtemplater(zip, {
@@ -128,46 +358,39 @@ export async function fillDocx(
 
   doc.render(data);
   const outZip = doc.getZip();
+
+  if (textFitPatches.length > 0) {
+    applyTextFitPatchesToDocxZip(outZip, textFitPatches);
+  }
   if (imageInsertions.length > 0) {
-    injectImagesIntoDocxZip(outZip, imageInsertions);
+    const insertResult = injectImagesIntoDocxZipDetailed(outZip, imageInsertions);
+    if (insertResult.missingLabels.length > 0) {
+      throw new Error(
+        `Could not place uploaded image(s) in this DOCX: ${insertResult.missingLabels.join(", ")}. Link the field to an embedded image in Field Studio → Objects or add its {{placeholder}} tag to the template.`,
+      );
+    }
+  }
+  if (mediaReplacements.length > 0) {
+    const result = replaceEmbeddedDocxImagesDetailed(outZip, mediaReplacements);
+    if (result.missingLabels.length > 0 || result.replacedCount < mediaReplacements.length) {
+      const details =
+        result.missingLabels.length > 0
+          ? result.missingLabels.join(", ")
+          : `${mediaReplacements.length - result.replacedCount} image field(s)`;
+      throw new Error(
+        `Could not replace embedded image(s) in this DOCX: ${details}. Open Field Studio → Objects to re-link the image.`,
+      );
+    }
   }
 
   return outZip.generate({ type: "blob", mimeType: DOCX_MIME }) as Blob;
 }
 
-function wrapTextToWidth(
-  text: string,
-  maxWidth: number,
-  font: { widthOfTextAtSize: (t: string, s: number) => number },
-  size: number,
-): string[] {
-  const lines: string[] = [];
-  for (const rawLine of text.split(/\r?\n/)) {
-    const words = rawLine.split(/\s+/).filter(Boolean);
-    if (words.length === 0) {
-      lines.push("");
-      continue;
-    }
-    let current = words[0]!;
-    for (let i = 1; i < words.length; i++) {
-      const candidate = `${current} ${words[i]!}`;
-      if (font.widthOfTextAtSize(candidate, size) <= maxWidth) {
-        current = candidate;
-      } else {
-        lines.push(current);
-        current = words[i]!;
-      }
-    }
-    lines.push(current);
-  }
-  return lines;
-}
-
 /**
  * Draw values and embedded images at each field's page-relative PDF coordinates
- * (points, origin bottom-left). Supports single-line text, wrapped multiline
- * address/textarea, vector checkboxes, styled italic signatures, and cropped/fit images.
- * Never mutates the caller's ArrayBuffer.
+ * (points, origin bottom-left) using real PDF font metrics for intelligent
+ * wrapping, auto font-size shrinking, alignment, line spacing, and optional clipping.
+ * Never mutates the caller's ArrayBuffer or content outside designated fields.
  */
 export async function fillPdf(
   template: ArrayBuffer,
@@ -197,7 +420,7 @@ export async function fillPdf(
     const type = resolveFieldType(f.field_type, f.position);
     const raw = values[f.key] ?? "";
     const pos = f.position;
-    const size = Math.max(7, Math.min(36, pos.size || 11));
+    const baseSize = Math.max(6, Math.min(72, pos.size || 11));
 
     if (type === "image") {
       if (!isImageDataUrl(raw)) continue;
@@ -225,7 +448,6 @@ export async function fillPdf(
           placement.cropBottom > 0);
 
       if (hasUncroppedCover) {
-        // Fallback clip path when uncropped bytes are used (e.g. headless Node tests).
         const visibleWFrac = Math.max(0.01, 1 - placement.cropLeft - placement.cropRight);
         const visibleHFrac = Math.max(0.01, 1 - placement.cropTop - placement.cropBottom);
         const scaledW = boxW / visibleWFrac;
@@ -288,49 +510,74 @@ export async function fillPdf(
     const text = formatValue(f, raw).replace(/₦/g, "N");
     if (!text) continue;
 
-    if (type === "signature") {
-      const sigSize = Math.max(size, 14);
-      const yOffset = pos.height ? pos.y + Math.max(2, (pos.height - sigSize) / 2) : pos.y;
-      page.drawText(text, {
-        x: pos.x + 2,
-        y: yOffset,
-        size: sigSize,
-        font: signatureFont,
-        color: rgb(0.08, 0.12, 0.3),
-      });
-      continue;
+    const defaults = defaultDimensionsForType(type);
+    const hasBox = Boolean(pos.width && pos.width > 12);
+    const boxW = Math.max(16, pos.width ?? defaults.width);
+    const boxH = Math.max(12, pos.height ?? defaults.height);
+    const paddingX = hasBox ? 2 : 0;
+    const paddingY = 1.5;
+
+    const font = type === "signature" ? signatureFont : regularFont;
+    const textColor = type === "signature" ? rgb(0.08, 0.12, 0.3) : rgb(0.1, 0.1, 0.1);
+    const initialSize = type === "signature" && !pos.text_fit ? Math.max(baseSize, 14) : baseSize;
+
+    const fitConfig = resolveTextFitConfig(pos.text_fit, type, initialSize);
+    const fit = fitTextInBox(
+      text,
+      Math.max(8, boxW - paddingX * 2),
+      Math.max(6, boxH - paddingY * 2),
+      fitConfig,
+      (t, sz) => font.widthOfTextAtSize(t, sz),
+    );
+
+    const shouldClip = fitConfig.mode === "clip" || fitConfig.overflow === "clip";
+    if (shouldClip && hasBox) {
+      page.pushOperators(
+        pushGraphicsState(),
+        rectangle(pos.x, pos.y, boxW, boxH),
+        clip(),
+        endPath(),
+      );
     }
 
-    const isMultiline = (type === "address" || type === "textarea") && pos.width && pos.width > 30;
-    if (isMultiline) {
-      const lineHeight = size * 1.25;
-      const lines = wrapTextToWidth(text, pos.width! - 4, regularFont, size);
-      const startY = pos.height ? pos.y + pos.height - size - 2 : pos.y;
-      lines.forEach((line, idx) => {
-        const y = startY - idx * lineHeight;
-        if (pos.height && y < pos.y - 2) return;
-        page.drawText(line, {
-          x: pos.x + 2,
-          y,
-          size,
-          font: regularFont,
-          color: rgb(0.1, 0.1, 0.1),
-        });
-      });
-      continue;
+    const totalTextHeight =
+      fit.lines.length === 0 ? 0 : fit.fontSize + Math.max(0, fit.lines.length - 1) * fit.lineHeight;
+
+    let firstBaselineY: number;
+    if (fitConfig.verticalAlign === "top") {
+      firstBaselineY = pos.y + boxH - paddingY - fit.fontSize * 0.85;
+    } else if (fitConfig.verticalAlign === "bottom") {
+      firstBaselineY = pos.y + paddingY + (totalTextHeight - fit.fontSize * 0.85);
+    } else {
+      firstBaselineY = pos.y + (boxH + totalTextHeight) / 2 - fit.fontSize * 0.82;
     }
 
-    // Single-line field: vertically centered inside height when box metadata is saved.
-    const yBaseline = pos.height
-      ? pos.y + Math.max(1, (pos.height - size * 0.75) / 2)
-      : pos.y;
-    page.drawText(text, {
-      x: pos.x + (pos.width ? 2 : 0),
-      y: yBaseline,
-      size,
-      font: regularFont,
-      color: rgb(0.1, 0.1, 0.1),
+    fit.lines.forEach((line, idx) => {
+      const y = firstBaselineY - idx * fit.lineHeight;
+      // When clipping is explicitly enabled, skip lines strictly outside the bottom bound
+      if (shouldClip && y < pos.y - fit.fontSize) return;
+      if (fitConfig.maxLines !== null && shouldClip && idx >= fitConfig.maxLines) return;
+
+      const lineW = font.widthOfTextAtSize(line, fit.fontSize);
+      let x = pos.x + paddingX;
+      if (fitConfig.textAlign === "center") {
+        x = pos.x + (boxW - lineW) / 2;
+      } else if (fitConfig.textAlign === "right") {
+        x = pos.x + boxW - paddingX - lineW;
+      }
+
+      page.drawText(line, {
+        x,
+        y,
+        size: fit.fontSize,
+        font,
+        color: textColor,
+      });
     });
+
+    if (shouldClip && hasBox) {
+      page.pushOperators(popGraphicsState());
+    }
   }
 
   const bytes = await pdf.save();

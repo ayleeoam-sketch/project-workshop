@@ -2,8 +2,10 @@ import { useEffect, useMemo, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import {
   AlertCircle,
+  AlertTriangle,
   Check,
   Copy,
+  Image as ImageIcon,
   ImagePlus,
   Loader2,
   Plus,
@@ -23,8 +25,14 @@ import {
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { downloadFromStorage } from "@/lib/data";
+import {
+  detectDocxEmbeddedObjects,
+  detectPdfImageRegions,
+  type DetectedDocxObject,
+  type DetectedPdfImageRegion,
+} from "@/lib/document-objects";
 import { replaceTextInDocxBuffer } from "@/lib/docx-edit";
-import { DOCX_MIME } from "@/lib/generate";
+import { collectTextFitWarnings, DOCX_MIME } from "@/lib/generate";
 import {
   ALL_IMAGE_FORMATS,
   DEFAULT_IMAGE_FIELD_CONFIG,
@@ -56,7 +64,13 @@ import {
 import { FieldInput } from "@/components/app/FieldInput";
 import { cn } from "@/lib/utils";
 import { DocxFieldEditor, type PreviewViewMode } from "./DocxFieldEditor";
+import {
+  DocumentObjectsPanel,
+  type CreateImageFieldInput,
+  type PendingImageObject,
+} from "./DocumentObjectsPanel";
 import { PdfFieldEditor } from "./PdfFieldEditor";
+import { TextFitSettingsPanel } from "./TextFitSettingsPanel";
 
 interface TemplateFieldStudioDialogProps {
   template: AdminTemplateRecord | null;
@@ -97,9 +111,13 @@ export function TemplateFieldStudioDialog({
   const [activePage, setActivePage] = useState(1);
   const [mobileTab, setMobileTab] = useState<"document" | "fields">("document");
   const [viewMode, setViewMode] = useState<PreviewViewMode>("fields");
-  const [sideTab, setSideTab] = useState<"manage" | "preview">("manage");
+  const [sideTab, setSideTab] = useState<"manage" | "objects" | "preview">("manage");
   const [previewValues, setPreviewValues] = useState<Record<string, string>>({});
   const [drawImageRequest, setDrawImageRequest] = useState(0);
+  const [docxObjects, setDocxObjects] = useState<DetectedDocxObject[]>([]);
+  const [pdfRegions, setPdfRegions] = useState<DetectedPdfImageRegion[]>([]);
+  const [loadingObjects, setLoadingObjects] = useState(false);
+  const [pendingImageObject, setPendingImageObject] = useState<PendingImageObject | null>(null);
 
   const [detecting, setDetecting] = useState(false);
   const [suggestions, setSuggestions] = useState<FieldSuggestion[] | null>(null);
@@ -127,6 +145,10 @@ export function TemplateFieldStudioDialog({
       setSuggestions(null);
       setPendingDocxReplace(null);
       setPanelError(null);
+      setDocxObjects([]);
+      setPdfRegions([]);
+      setLoadingObjects(false);
+      setPendingImageObject(null);
       setDirty(false);
       return;
     }
@@ -167,6 +189,44 @@ export function TemplateFieldStudioDialog({
       cancelled = true;
     };
   }, [template]);
+
+  useEffect(() => {
+    if (!template || !buffer) {
+      setDocxObjects([]);
+      setPdfRegions([]);
+      setLoadingObjects(false);
+      return;
+    }
+    let cancelled = false;
+    setLoadingObjects(true);
+    const task =
+      template.file_type === "pdf"
+        ? detectPdfImageRegions(buffer.slice(0)).then((regions) => {
+            if (!cancelled) {
+              setPdfRegions(regions);
+              setDocxObjects([]);
+            }
+          })
+        : detectDocxEmbeddedObjects(buffer.slice(0)).then((objects) => {
+            if (!cancelled) {
+              setDocxObjects(objects);
+              setPdfRegions([]);
+            }
+          });
+    task
+      .catch(() => {
+        if (!cancelled) {
+          setDocxObjects([]);
+          setPdfRegions([]);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingObjects(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [template, buffer]);
 
   const duplicateKeys = useMemo(() => {
     const counts = new Map<string, number>();
@@ -299,6 +359,113 @@ export function TemplateFieldStudioDialog({
     }
     addImageField(null);
     toast.success("Added image field — copy its {{tag}} into your DOCX template.");
+  }
+
+  function createFieldFromDocxObject(obj: DetectedDocxObject, input: CreateImageFieldInput) {
+    const existingIdx = fields.findIndex(
+      (f) =>
+        f.position?.source_object?.partName === obj.partName &&
+        f.position?.source_object?.rId === obj.rId,
+    );
+    if (existingIdx >= 0) {
+      setSelectedIndex(existingIdx);
+      setSideTab("manage");
+      setMobileTab("fields");
+      return;
+    }
+
+    const baseLabel = input.label.trim() || obj.altText?.trim() || obj.name || "Embedded Image";
+    const key = makeUniqueKey(input.key || baseLabel);
+    const cfg: ImageFieldConfig = resolveImageConfig({
+      ...DEFAULT_IMAGE_FIELD_CONFIG,
+      width: Math.max(20, Math.round(obj.widthPt)),
+      height: Math.max(20, Math.round(obj.heightPt)),
+    });
+    const next: TemplateFieldRecord = {
+      key,
+      label: baseLabel,
+      field_type: "image",
+      required: input.required,
+      options: [],
+      sort_order: fields.length,
+      origin: "manual",
+      placeholder_text: undefined,
+      position: {
+        page: 1,
+        x: 0,
+        y: 0,
+        size: 11,
+        width: cfg.width,
+        height: cfg.height,
+        source: "manual",
+        input_kind: "image",
+        image_config: cfg,
+        source_object: {
+          partName: obj.partName,
+          rId: obj.rId,
+          mediaPath: obj.mediaPath,
+          placement: obj.placement,
+        },
+      },
+    };
+    setFields((prev) => [...prev, next]);
+    setSelectedIndex(fields.length);
+    setDirty(true);
+    setSideTab("manage");
+    setMobileTab("fields");
+    toast.success(`Created image field "${baseLabel}" linked to ${obj.rId}.`);
+  }
+
+  function createFieldFromPdfRegion(region: DetectedPdfImageRegion, input: CreateImageFieldInput) {
+    const existingIdx = fields.findIndex((f) => {
+      if (f.field_type !== "image" || !f.position) return false;
+      return (
+        f.position.page === region.page &&
+        Math.abs(f.position.x - region.position.x) <= 6 &&
+        Math.abs(f.position.y - region.position.y) <= 6
+      );
+    });
+    if (existingIdx >= 0) {
+      setSelectedIndex(existingIdx);
+      setActivePage(region.page);
+      setSideTab("manage");
+      setMobileTab("fields");
+      return;
+    }
+
+    const baseLabel = input.label.trim() || region.label || "PDF Image";
+    const key = makeUniqueKey(input.key || baseLabel);
+    const width = Math.max(20, Math.round(region.position.width ?? DEFAULT_IMAGE_FIELD_CONFIG.width));
+    const height = Math.max(20, Math.round(region.position.height ?? DEFAULT_IMAGE_FIELD_CONFIG.height));
+    const cfg: ImageFieldConfig = resolveImageConfig({
+      ...DEFAULT_IMAGE_FIELD_CONFIG,
+      width,
+      height,
+    });
+    const next: TemplateFieldRecord = {
+      key,
+      label: baseLabel,
+      field_type: "image",
+      required: input.required,
+      options: [],
+      sort_order: fields.length,
+      origin: "manual",
+      position: {
+        ...region.position,
+        width: cfg.width,
+        height: cfg.height,
+        source: "manual",
+        input_kind: "image",
+        image_config: cfg,
+      },
+    };
+    setFields((prev) => [...prev, next]);
+    setSelectedIndex(fields.length);
+    setActivePage(region.page);
+    setDirty(true);
+    setSideTab("manage");
+    setMobileTab("fields");
+    toast.success(`Created image field "${baseLabel}" from detected region.`);
   }
 
   function updateImageConfig(index: number, patch: Partial<ImageFieldConfig>) {
@@ -724,16 +891,23 @@ export function TemplateFieldStudioDialog({
                 viewMode={viewMode}
                 previewValues={previewValues}
                 drawImageRequest={drawImageRequest}
+                detectedImageRegions={pdfRegions}
                 onViewModeChange={handleViewModeChange}
                 onActivePageChange={setActivePage}
                 onSelectField={(idx) => setSelectedIndex(idx)}
                 onUpdateFieldPosition={(idx, pos) => updateField(idx, { position: pos })}
                 onPlaceNewField={(pos, hint) => addManualField(pos, hint)}
                 onPlaceImageField={(pos) => addImageField(pos)}
+                onCreateFieldFromImageRegion={(region) => {
+                  setPendingImageObject({ kind: "pdf", region });
+                  setSideTab("objects");
+                  setMobileTab("fields");
+                }}
               />
             ) : (
               <DocxFieldEditor
                 buffer={buffer}
+                templateId={template?.id}
                 fields={fields}
                 selectedIndex={selectedIndex}
                 viewMode={viewMode}
@@ -772,7 +946,7 @@ export function TemplateFieldStudioDialog({
                   type="button"
                   onClick={() => setSideTab("manage")}
                   className={cn(
-                    "rounded px-2.5 py-1 font-medium transition-colors",
+                    "rounded px-2 py-1 font-medium transition-colors",
                     sideTab === "manage"
                       ? "bg-card text-foreground shadow-sm"
                       : "text-muted-foreground hover:text-foreground",
@@ -782,12 +956,24 @@ export function TemplateFieldStudioDialog({
                 </button>
                 <button
                   type="button"
+                  onClick={() => setSideTab("objects")}
+                  className={cn(
+                    "rounded px-2 py-1 font-medium transition-colors tabular-nums",
+                    sideTab === "objects"
+                      ? "bg-card text-foreground shadow-sm"
+                      : "text-muted-foreground hover:text-foreground",
+                  )}
+                >
+                  Objects ({isPdf ? pdfRegions.length : docxObjects.length})
+                </button>
+                <button
+                  type="button"
                   onClick={() => {
                     setSideTab("preview");
                     setViewMode("filled");
                   }}
                   className={cn(
-                    "rounded px-2.5 py-1 font-medium transition-colors",
+                    "rounded px-2 py-1 font-medium transition-colors",
                     sideTab === "preview"
                       ? "bg-card text-foreground shadow-sm"
                       : "text-muted-foreground hover:text-foreground",
@@ -805,9 +991,9 @@ export function TemplateFieldStudioDialog({
                   onClick={() => addManualField()}
                 >
                   <Plus className="h-3.5 w-3.5" />
-                  Add field
+                  Add
                 </Button>
-              ) : (
+              ) : sideTab === "preview" ? (
                 <Button
                   type="button"
                   size="sm"
@@ -818,10 +1004,31 @@ export function TemplateFieldStudioDialog({
                 >
                   Fill sample
                 </Button>
-              )}
+              ) : null}
             </div>
 
-            {sideTab === "preview" ? (
+            {sideTab === "objects" ? (
+              <DocumentObjectsPanel
+                isPdf={isPdf}
+                loading={loadingObjects}
+                docxObjects={docxObjects}
+                pdfRegions={pdfRegions}
+                fields={fields}
+                selectedIndex={selectedIndex}
+                pendingObject={pendingImageObject}
+                onPendingObjectChange={setPendingImageObject}
+                onSelectField={(idx) => {
+                  setSelectedIndex(idx);
+                  const targetPage = fields[idx]?.position?.page;
+                  if (isPdf && targetPage) setActivePage(targetPage);
+                  setSideTab("manage");
+                }}
+                onCreateFromDocxObject={createFieldFromDocxObject}
+                onCreateFromPdfRegion={createFieldFromPdfRegion}
+                onStartDrawImage={triggerAddImageField}
+                onDeleteField={deleteField}
+              />
+            ) : sideTab === "preview" ? (
               <div className="flex-1 space-y-4 overflow-y-auto p-4">
                 <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
                   <span>Enter temporary values to test the live filled preview. The original template is never modified.</span>
@@ -835,6 +1042,30 @@ export function TemplateFieldStudioDialog({
                     </button>
                   )}
                 </div>
+                {(() => {
+                  const previewWarnings = collectTextFitWarnings(fields, previewValues);
+                  if (previewWarnings.length === 0) return null;
+                  return (
+                    <div
+                      role="status"
+                      className="space-y-1 rounded-lg border border-warning/40 bg-warning/10 px-3 py-2 text-[11px] text-warning"
+                    >
+                      <p className="flex items-center gap-1.5 font-semibold">
+                        <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                        <span>
+                          {previewWarnings.length} field{previewWarnings.length === 1 ? "" : "s"} exceed boundary limits
+                        </span>
+                      </p>
+                      <ul className="space-y-0.5 pl-5 list-disc">
+                        {previewWarnings.map((w) => (
+                          <li key={w.key}>
+                            <strong className="font-medium">{w.label}:</strong> {w.message}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  );
+                })()}
                 {fields.length === 0 ? (
                   <div className="rounded-lg border border-dashed px-4 py-8 text-center text-xs text-muted-foreground">
                     Add or detect fields first to test live document filling.
@@ -1069,9 +1300,12 @@ export function TemplateFieldStudioDialog({
                       >
                         <div className="flex items-start justify-between gap-2">
                           <div className="min-w-0">
-                            <p className="truncate font-semibold text-foreground">
-                              {field.label || "Untitled field"}
-                              {field.required && <span className="ml-1 text-primary">*</span>}
+                            <p className="flex items-center gap-1.5 truncate font-semibold text-foreground">
+                              {field.field_type === "image" && (
+                                <ImageIcon className="h-3.5 w-3.5 shrink-0 text-primary" />
+                              )}
+                              <span className="truncate">{field.label || "Untitled field"}</span>
+                              {field.required && <span className="text-primary">*</span>}
                             </p>
                             <p className="mt-0.5 truncate text-muted-foreground tabular-nums">
                               <span className={cn("font-mono", isDup && "text-destructive font-semibold")}>
@@ -1080,7 +1314,13 @@ export function TemplateFieldStudioDialog({
                               <span aria-hidden="true"> · </span>
                               <span className="capitalize">{field.field_type}</span>
                               <span aria-hidden="true"> · </span>
-                              <span>{field.origin === "manual" ? "Manual" : "Auto"}</span>
+                              <span>
+                                {field.position?.source_object
+                                  ? `Linked (${field.position.source_object.rId})`
+                                  : field.origin === "manual"
+                                    ? "Manual"
+                                    : "Auto"}
+                              </span>
                               {isPdf && field.position && (
                                 <>
                                   <span aria-hidden="true"> · </span>
@@ -1090,7 +1330,7 @@ export function TemplateFieldStudioDialog({
                             </p>
                           </div>
                           <div className="flex items-center gap-0.5 shrink-0">
-                            {!isPdf && (
+                            {!isPdf && !field.position?.source_object && (
                               <Button
                                 type="button"
                                 size="icon"
@@ -1228,9 +1468,44 @@ export function TemplateFieldStudioDialog({
                       if (next.length === 0) return;
                       updateImageConfig(selectedIndex, { acceptedFormats: next });
                     };
+                    const linkedDocxObj = selectedField.position?.source_object
+                      ? docxObjects.find(
+                          (o) =>
+                            o.partName === selectedField.position?.source_object?.partName &&
+                            o.rId === selectedField.position?.source_object?.rId,
+                        )
+                      : undefined;
                     return (
                       <div className="space-y-3 rounded-lg border bg-muted/30 p-3 text-xs">
-                        <p className="font-semibold text-foreground">Image field settings</p>
+                        <div className="flex items-center justify-between gap-2">
+                          <p className="font-semibold text-foreground">Image field settings</p>
+                          {selectedField.position?.source_object && (
+                            <span className="text-[10px] font-medium text-primary">
+                              Linked · {selectedField.position.source_object.rId}
+                            </span>
+                          )}
+                        </div>
+                        {linkedDocxObj && (
+                          <div className="flex items-center gap-2.5 rounded border bg-card p-2">
+                            <div className="grid h-11 w-11 shrink-0 place-items-center overflow-hidden rounded border bg-white">
+                              {linkedDocxObj.previewDataUrl ? (
+                                <img
+                                  src={linkedDocxObj.previewDataUrl}
+                                  alt={selectedField.label}
+                                  className="h-full w-full object-contain"
+                                />
+                              ) : (
+                                <ImageIcon className="h-4 w-4 text-slate-400" />
+                              )}
+                            </div>
+                            <div className="min-w-0 text-[11px] text-muted-foreground tabular-nums">
+                              <p className="truncate font-medium text-foreground">{linkedDocxObj.name}</p>
+                              <p className="truncate">
+                                {linkedDocxObj.area} · {linkedDocxObj.placement} · {linkedDocxObj.rId}
+                              </p>
+                            </div>
+                          </div>
+                        )}
                         <div className="grid grid-cols-2 gap-2 tabular-nums">
                           <div>
                             <Label className="text-[11px] text-muted-foreground">Width (pt)</Label>
@@ -1332,12 +1607,40 @@ export function TemplateFieldStudioDialog({
 
                         {!isPdf && (
                           <p className="text-[11px] text-muted-foreground">
-                            Place <code className="rounded bg-muted px-1 font-mono">{"{{" + selectedField.key + "}}"}</code> where this image should appear in your DOCX.
+                            {selectedField.position?.source_object ? (
+                              <>
+                                Replaces embedded image{" "}
+                                <code className="rounded bg-muted px-1 font-mono">
+                                  {selectedField.position.source_object.rId}
+                                </code>{" "}
+                                ({selectedField.position.source_object.placement}) in place. Unrelated images remain untouched.
+                              </>
+                            ) : (
+                              <>
+                                Place{" "}
+                                <code className="rounded bg-muted px-1 font-mono">
+                                  {"{{" + selectedField.key + "}}"}
+                                </code>{" "}
+                                where this image should appear in your DOCX.
+                              </>
+                            )}
                           </p>
                         )}
                       </div>
                     );
                   })()}
+
+                  {selectedField.field_type !== "image" &&
+                    selectedField.field_type !== "checkbox" && (
+                      <TextFitSettingsPanel
+                        field={selectedField}
+                        isPdf={isPdf}
+                        sampleText={previewValues[selectedField.key]}
+                        onUpdatePosition={(nextPos) =>
+                          updateField(selectedIndex, { position: nextPos })
+                        }
+                      />
+                    )}
 
                   {isPdf && selectedField.position && (
                     <div className="grid grid-cols-3 gap-2 border-t pt-3 text-xs tabular-nums">

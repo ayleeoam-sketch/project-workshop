@@ -5,10 +5,12 @@ import { convertDocxToPdf } from "./docx-render.functions";
 
 const CLIENT_CACHE_LIMIT = 12;
 
+export type ActiveClientDocxEngine = "cloudconvert" | "worker" | "libreoffice";
+
 export type ClientDocxRenderResult =
   | {
       ok: true;
-      engine: "worker" | "libreoffice";
+      engine: ActiveClientDocxEngine;
       cached: boolean;
       pdfBuffer: ArrayBuffer;
       sha256: string;
@@ -21,9 +23,14 @@ export type ClientDocxRenderResult =
       retryable: boolean;
     };
 
+export interface RequestDocxPdfOptions {
+  bypassCache?: boolean;
+  templateId?: string;
+}
+
 interface ClientCacheEntry {
   pdfBuffer: ArrayBuffer;
-  engine: "worker" | "libreoffice";
+  engine: ActiveClientDocxEngine;
   sha256: string;
 }
 
@@ -72,21 +79,23 @@ export function clearClientDocxPdfCache(): void {
 
 /**
  * Converts a DOCX ArrayBuffer or Blob into a Print-Layout PDF via the server
- * LibreOffice pipeline, caching results in memory by SHA-256 content hash.
+ * CloudConvert pipeline (with optional LibreOffice fallback), caching results
+ * in memory by content hash.
  */
 export async function requestDocxPdfPreview(
   input: ArrayBuffer | Blob,
-  options?: { bypassCache?: boolean },
+  options?: RequestDocxPdfOptions,
 ): Promise<ClientDocxRenderResult> {
   const buffer = input instanceof ArrayBuffer ? input.slice(0) : await input.arrayBuffer();
   const sha256 = await hashArrayBufferSha256(buffer);
+  const cacheKey = `${options?.templateId ?? "adhoc"}:${sha256}`;
 
   if (!options?.bypassCache) {
-    const hit = clientPdfCache.get(sha256);
+    const hit = clientPdfCache.get(cacheKey);
     if (hit) {
       // Refresh LRU ordering
-      clientPdfCache.delete(sha256);
-      clientPdfCache.set(sha256, hit);
+      clientPdfCache.delete(cacheKey);
+      clientPdfCache.set(cacheKey, hit);
       return {
         ok: true,
         engine: hit.engine,
@@ -98,7 +107,7 @@ export async function requestDocxPdfPreview(
     }
   }
 
-  const existing = clientInFlight.get(sha256);
+  const existing = clientInFlight.get(cacheKey);
   if (existing && !options?.bypassCache) {
     return existing;
   }
@@ -109,6 +118,7 @@ export async function requestDocxPdfPreview(
       const res = await convertDocxToPdf({
         data: {
           docxBase64,
+          ...(options?.templateId ? { templateId: options.templateId } : {}),
           ...(options?.bypassCache !== undefined ? { bypassCache: options.bypassCache } : {}),
         },
       });
@@ -122,7 +132,7 @@ export async function requestDocxPdfPreview(
         const oldest = clientPdfCache.keys().next().value;
         if (oldest) clientPdfCache.delete(oldest);
       }
-      clientPdfCache.set(sha256, {
+      clientPdfCache.set(cacheKey, {
         pdfBuffer: pdfBuffer.slice(0),
         engine: res.engine,
         sha256: res.sha256,
@@ -149,10 +159,10 @@ export async function requestDocxPdfPreview(
     }
   })();
 
-  clientInFlight.set(sha256, task);
+  clientInFlight.set(cacheKey, task);
   try {
     return await task;
   } finally {
-    clientInFlight.delete(sha256);
+    clientInFlight.delete(cacheKey);
   }
 }
