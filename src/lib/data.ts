@@ -1,7 +1,7 @@
 import { queryOptions } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
 import type { FieldDef } from "./generate";
-import type { PdfPosition } from "./recognition";
+import { resolveFieldType, type PdfPosition } from "./recognition";
 
 export const meQuery = queryOptions({
   queryKey: ["me"],
@@ -47,14 +47,17 @@ export async function fetchTemplateFields(templateId: string): Promise<FieldDef[
     .eq("template_id", templateId)
     .order("sort_order");
   if (error) throw error;
-  return (data ?? []).map((f) => ({
-    key: f.key,
-    label: f.label,
-    field_type: f.field_type,
-    required: f.required,
-    options: f.options ?? [],
-    position: (f.position as unknown as PdfPosition | null) ?? null,
-  }));
+  return (data ?? []).map((f) => {
+    const position = (f.position as unknown as PdfPosition | null) ?? null;
+    return {
+      key: f.key,
+      label: f.label,
+      field_type: resolveFieldType(f.field_type, position),
+      required: f.required,
+      options: f.options ?? [],
+      position,
+    };
+  });
 }
 
 export const settingsQuery = queryOptions({

@@ -2,9 +2,9 @@ import { Link, useNavigate, useRouterState } from "@tanstack/react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
 import { meQuery, settingsQuery } from "@/lib/data";
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import {
-  LayoutDashboard, FilePlus2, FileStack, Layers, FolderOpen, Users, History, Settings, Menu, X, LogOut,
+  LayoutDashboard, FilePlus2, FileStack, Layers, FolderOpen, Users, History, Settings, Menu, X, LogOut, Moon, Sun,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 
@@ -64,11 +64,38 @@ function NavList({ onNavigate }: { onNavigate?: () => void }) {
 
 export function AppShell({ children }: { children: ReactNode }) {
   const [open, setOpen] = useState(false);
+  const [dark, setDark] = useState(false);
   const { data: me } = useQuery(meQuery);
   const { data: settings } = useQuery(settingsQuery);
   const businessName = settings?.business_name?.trim() || "AY-LEE INTEGRATED VENTURES";
   const queryClient = useQueryClient();
   const navigate = useNavigate();
+
+  useEffect(() => {
+    try {
+      const saved = window.localStorage.getItem("aylee-theme");
+      const prefersDark = window.matchMedia?.("(prefers-color-scheme: dark)").matches ?? false;
+      const shouldBeDark = saved ? saved === "dark" : prefersDark;
+      setDark(shouldBeDark);
+      document.documentElement.classList.toggle("dark", shouldBeDark);
+    } catch {
+      // Ignore storage access errors in restricted browsing contexts.
+    }
+  }, []);
+
+  function toggleTheme() {
+    setDark((prev) => {
+      const next = !prev;
+      document.documentElement.classList.toggle("dark", next);
+      try {
+        window.localStorage.setItem("aylee-theme", next ? "dark" : "light");
+      } catch {
+        // Ignore storage access errors.
+      }
+      return next;
+    });
+  }
+
   const name = me?.profile?.full_name || me?.user.email || "";
   const initials = name.split(/\s+/).map((w) => w[0]).join("").slice(0, 2).toUpperCase();
   async function signOut() {
@@ -116,7 +143,22 @@ export function AppShell({ children }: { children: ReactNode }) {
             <div className="grid h-9 w-9 place-items-center rounded-full bg-primary-soft text-sm font-semibold text-primary">
               {initials}
             </div>
-            <button aria-label="Sign out" title="Sign out" onClick={signOut} className="rounded-md p-2 text-muted-foreground hover:bg-muted hover:text-foreground">
+            <button
+              type="button"
+              aria-label={dark ? "Switch to light mode" : "Switch to dark mode"}
+              title={dark ? "Light mode" : "Dark mode"}
+              onClick={toggleTheme}
+              className="rounded-md p-2 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              {dark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+            </button>
+            <button
+              type="button"
+              aria-label="Sign out"
+              title="Sign out"
+              onClick={signOut}
+              className="rounded-md p-2 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            >
               <LogOut className="h-4 w-4" />
             </button>
           </div>

@@ -11,6 +11,7 @@ import { Label } from "@/components/ui/label";
 import { supabase } from "@/integrations/supabase/client";
 import { downloadFromStorage, fetchTemplateFields, logActivity, meQuery, saveGeneratedDocument } from "@/lib/data";
 import { downloadBlob, fillTemplate, missingRequired, safeFileName } from "@/lib/generate";
+import { sanitizeDocumentDataForStorage } from "@/lib/image-fields";
 import { pageHead } from "@/lib/seo";
 
 export const Route = createFileRoute("/_authenticated/generate")({
@@ -60,10 +61,14 @@ function Generate() {
     setBusy(true);
     try {
       const blob = await fillTemplate(template.file_type, bundle.buffer, bundle.fields, values);
-      const firstValue = bundle.fields.map((f) => values[f.key]).find((v) => v?.trim());
+      const firstValue = bundle.fields
+        .filter((f) => f.field_type !== "image")
+        .map((f) => values[f.key])
+        .find((v) => v?.trim());
       const title = `${template.name}${firstValue ? ` — ${firstValue}` : ""}`;
       const format = template.file_type as "docx" | "pdf";
-      const id = await saveGeneratedDocument({ userId: me.user.id, templateId: template.id, templateName: template.name, title, format, blob, data: values });
+      const safeData = sanitizeDocumentDataForStorage(bundle.fields, values);
+      const id = await saveGeneratedDocument({ userId: me.user.id, templateId: template.id, templateName: template.name, title, format, blob, data: safeData });
       const audit = await logActivity("Generated document", "document", id, { title, template: template.name });
       downloadBlob(blob, `${safeFileName(title)}.${format}`);
       if (audit.error) {
